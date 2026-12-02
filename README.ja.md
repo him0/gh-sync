@@ -50,20 +50,23 @@ git リポジトリの中で `gh sync` を実行します。
 
 ### マージ済みのブランチ
 
-upstream が削除されたブランチは、次のどちらかに当てはまればマージ済みとみなします。
+upstream が削除されたブランチは、次のいずれかに当てはまればマージ済みとみなします。
 
 - 全コミットが main remote のデフォルトブランチに含まれる。
-- 先頭が、マージ済み pull request の head か、そのコミットのいずれかと一致する。squash や rebase でのマージと、pull request より遅れているブランチ(GitHub の「Update branch」や、ほかの場所からの push があった場合)がこれに当たります。どの pull request かはメッセージに出ます: `Deleted branch <name> (was <sha>, merged via #<number>).`
+- 先頭が、マージ済み pull request の head か、そのコミットのいずれかと一致する。squash や rebase でのマージと、pull request より遅れているブランチ(GitHub の「Update branch」や、ほかの場所からの push があった場合)がこれに当たります。
+- 直線的な履歴が pull request のマージ前に rebase された。マージ済み pull request の head がデフォルトブランチに含まれ、ローカルにしかない各コミットが、同じ祖先経路上のコミットと順番どおりに一致することが条件です。親と結果の tree、author、コミットメッセージを比較します。下位の pull request のマージ後に rebase された stacked PR も対象です。
 
 マージ済み pull request の head の上にコミットを追加したブランチは残します。
 
-pull request は `gh api graphql` で確認します。確認するのは各 pull request の最後の 100 コミットだけで、追加の fetch はしません。確認できなかった場合、その結果が必要なブランチは残します。[トラブルシューティング](#トラブルシューティング)を参照してください。
+一致する pull request がある場合は、削除メッセージにその番号が出ます: `Deleted branch <name> (was <sha>, merged via #<number>).`
+
+pull request とその最後の 100 コミットは `gh api graphql` で確認します。rebase されたコミットの確認では、ローカルにしかない最大 200 コミットと、マージ済み pull request の head からたどれる最大 200 コミットを比較します。追加の fetch はしません。検索に失敗した場合や、一致を確認できない場合は、ブランチを残します。[トラブルシューティング](#トラブルシューティング)を参照してください。
 
 `gh` を呼ぶのは、github.com、`*.ghe.com`、`GH_HOST` のホスト、`gh auth login` でログイン済みのホストだけです。それ以外のホストの remote には、`GH_ENTERPRISE_TOKEN` のものも含めてトークンを送りません。
 
 ### 安全性
 
-- merge、rebase、強制更新、push は一切しません。ローカルにしか無いコミットを持つブランチは必ず残ります。
+- merge、rebase、強制更新、push は一切しません。ローカルの全コミットがマージ済みと確認できないブランチは残します。
 - 削除されうるのは、upstream を git が prune した(`[gone]`)ブランチだけです。upstream を一度も設定していないブランチや、upstream が fetch refspec の対象外のブランチ(single-branch クローン、`gh pr checkout` による `refs/pull/<N>/head`)は削除しません。
 - 削除するブランチをチェックアウト中の場合は、先にデフォルトブランチへ切り替えます。ローカルに無ければ main remote から作成します。
 - [別の worktree](#別の-worktree) でチェックアウトされているブランチは更新しません。削除するのは `--remove-worktrees` を付けたときだけです。
