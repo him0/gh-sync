@@ -6,8 +6,8 @@ import (
 	"strings"
 )
 
-// Cap the local proof and the history searched from each PR head. The local
-// log also needs the boundary commit for the oldest commit's parent tree.
+// Cap the local proof and the history searched from each PR head. Both logs
+// can include one additional commit for the oldest candidate's parent tree.
 const restackHistoryLimit = 200
 
 type restackCommit struct {
@@ -38,7 +38,7 @@ func matchRewrittenPR(prs []mergedPR, c squashCandidate, defaultRef string) int 
 				}
 			}
 		}
-		if matchesRestackHistory(local, readRestackHistory(restackHistoryLimit, pr.HeadRefOid), pr) {
+		if matchesRestackHistory(local, readRestackHistory(restackHistoryLimit+1, pr.HeadRefOid), pr) {
 			return pr.Number
 		}
 	}
@@ -47,7 +47,11 @@ func matchRewrittenPR(prs []mergedPR, c squashCandidate, defaultRef string) int 
 
 func matchesRestackHistory(local, merged []restackCommit, pr mergedPR) bool {
 	byOID := make(map[string]restackCommit, len(merged))
-	for _, commit := range merged {
+	for i, commit := range merged {
+		if i == restackHistoryLimit {
+			// The extra record supplies only a parent tree, not a match.
+			commit.parents = nil
+		}
 		byOID[commit.oid] = commit
 	}
 	matchParent := func(oid string, i int) string {

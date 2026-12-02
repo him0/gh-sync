@@ -892,6 +892,57 @@ func TestRunKeepsRewrittenBranchWithoutMergedHead(t *testing.T) {
 	}
 }
 
+func TestRunRewrittenPRHistoryLimit(t *testing.T) {
+	f := newSyncFixture(t)
+	oldBase := f.sha(f.upstream, "main")
+	f.commit(f.upstream, "Advance base without changing files")
+	newBase := f.sha(f.upstream, "main")
+
+	// Import both histories in one git process. Empty commits have matching
+	// trees and distinct messages, but the changed base gives them new SHAs.
+	var input strings.Builder
+	for _, branch := range []struct{ name, base string }{{"over-limit", oldBase}, {"rewritten", newBase}} {
+		for i := 1; i <= 201; i++ {
+			message := fmt.Sprintf("Change %d", i)
+			fmt.Fprintf(&input, "commit refs/heads/%s\ncommitter Test <test@test.com> 1234567890 +0000\ndata %d\n%s\n", branch.name, len(message), message)
+			if i == 1 {
+				fmt.Fprintf(&input, "from %s\n", branch.base)
+			}
+			input.WriteByte('\n')
+		}
+	}
+	cmd := exec.Command("git", "fast-import", "--quiet")
+	cmd.Dir = f.upstream
+	cmd.Stdin = strings.NewReader(input.String())
+	if output, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("git fast-import: %v\n%s", err, output)
+	}
+	f.upstreamGit("branch", "at-limit", "over-limit^")
+	f.upstreamGit("push", "--quiet", "origin", "at-limit", "over-limit")
+	f.trackRemoteBranch("at-limit")
+	f.trackRemoteBranch("over-limit")
+	atLimitTip := f.sha(f.local, "at-limit")
+	overLimitTip := f.sha(f.local, "over-limit")
+	f.mergeIntoUpstreamMain("rewritten")
+	f.upstreamGit("push", "--quiet", "origin", "--delete", "at-limit", "over-limit")
+
+	var calls []prLookup
+	f.findMergedPRs = stubMergedPRs(map[string][]mergedPR{
+		"at-limit":   {{Number: 20, HeadRefOid: f.sha(f.upstream, "rewritten^")}},
+		"over-limit": {{Number: 21, HeadRefOid: f.sha(f.upstream, "rewritten")}},
+	}, &calls)
+	res := f.sync()
+	if res.err != nil {
+		t.Fatalf("run() error: %v", res.err)
+	}
+	assertContains(t, "stdout", res.stdout, fmt.Sprintf("Deleted branch at-limit (was %s, merged via #20).", atLimitTip[:7]))
+	if f.localBranchExists("at-limit") {
+		t.Error("branch with 200 equivalent commits was kept")
+	}
+	assertContains(t, "stderr", res.stderr, "'over-limit' was deleted on origin, but 201 commits")
+	f.assertBranchAt("over-limit", overLimitTip)
+}
+
 // TestRunKeepsBranchWithCommitsAddedAfterMerge checks that a branch with
 // commits on top of a merged pull request's head is kept, and that the
 // warning names the pull request and counts the added commits.
