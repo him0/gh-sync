@@ -50,20 +50,23 @@ Run `gh sync` anywhere inside a git repository.
 
 ### Merged branches
 
-A branch whose upstream was deleted counts as merged when either is true:
+A branch whose upstream was deleted counts as merged when any of these conditions is true:
 
 - All its commits are in the main remote's default branch.
-- Its tip is the head, or one of the commits, of a merged pull request. This covers squash and rebase merges, and a branch that is behind its pull request (GitHub's "Update branch", a commit pushed from elsewhere). The message says which one: `Deleted branch <name> (was <sha>, merged via #<number>).`
+- Its tip is the head, or one of the commits, of a merged pull request. This covers squash and rebase merges, and a branch that is behind its pull request (GitHub's "Update branch", a commit pushed from elsewhere).
+- Its linear history was rebased before the pull request merged. The merged PR head must be in the default branch. Each local-only commit must match a commit on the same ancestry path, in order, by parent tree, result tree, author and message. This also covers stacked PRs rebased after a lower PR merges.
 
 A branch with commits added on top of a merged pull request's head is kept.
 
-Pull requests are looked up with `gh api graphql`. Only the last 100 commits of each are checked, and nothing extra is fetched. If the lookup fails, the branches that depend on it are kept; see [Troubleshooting](#troubleshooting).
+When gh-sync finds a matching pull request, the message names it: `Deleted branch <name> (was <sha>, merged via #<number>).`
+
+gh-sync uses `gh api graphql` to look up pull requests and their last 100 commits. To check for rewritten commits, it compares up to 200 local-only commits with up to 200 commits from the merged PR head. It does not fetch more objects. If the lookup fails or the comparison cannot prove a match, it keeps the branch. See [Troubleshooting](#troubleshooting).
 
 `gh` is only called for github.com, `*.ghe.com`, the host in `GH_HOST`, and hosts you logged in to with `gh auth login`. A remote on any other host is never sent a token, including one from `GH_ENTERPRISE_TOKEN`.
 
 ### Safety
 
-- gh-sync never merges, rebases, force-updates or pushes. A branch with local-only commits is always kept.
+- gh-sync never merges, rebases, force-updates or pushes. It keeps branches if it cannot account for all their local commits.
 - Only a branch whose upstream git pruned (`[gone]`) can be deleted. Branches that never had an upstream, or whose upstream is outside the fetch refspec (a single-branch clone, `refs/pull/<N>/head` from `gh pr checkout`), are never deleted.
 - If the branch to delete is checked out, gh-sync first switches to the default branch, creating it from the main remote if needed.
 - A branch checked out in [another worktree](#other-worktrees) is never updated, and is deleted only with `--remove-worktrees`.
