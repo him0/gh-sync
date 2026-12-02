@@ -1,0 +1,139 @@
+package main
+
+import (
+	"os/exec"
+	"strconv"
+	"strings"
+)
+
+// Cap the local proof and the history searched from each PR head. The local
+// log also needs the boundary commit for the oldest commit's parent tree.
+const restackHistoryLimit = 200
+
+type restackCommit struct {
+	oid, tree, authorAndMessage string
+	parents                     []string
+	boundary                    bool
+}
+
+func matchRewrittenPR(prs []mergedPR, c squashCandidate, defaultRef string) int {
+	if c.ahead > restackHistoryLimit {
+		return 0
+	}
+	var local []restackCommit
+	for _, pr := range prs {
+		// The API head must be an actual ancestor of the fetched default ref.
+		// Squash or rebase merges do not supply this proof.
+		if !isCommitOID(pr.HeadRefOid) || localHistoryCommand("merge-base", "--is-ancestor", pr.HeadRefOid, defaultRef).Run() != nil {
+			continue
+		}
+		if local == nil {
+			local = readRestackHistory(c.ahead+1, "--boundary", c.tip, "--not", defaultRef)
+			if len(local) != c.ahead+1 || !local[c.ahead].boundary {
+				return 0
+			}
+			for i, commit := range local[:c.ahead] {
+				if commit.boundary || len(commit.parents) != 1 || commit.parents[0] != local[i+1].oid {
+					return 0
+				}
+			}
+		}
+		if matchesRestackHistory(local, readRestackHistory(restackHistoryLimit, pr.HeadRefOid), pr) {
+			return pr.Number
+		}
+	}
+	return 0
+}
+
+func matchesRestackHistory(local, merged []restackCommit, pr mergedPR) bool {
+	byOID := make(map[string]restackCommit, len(merged))
+	for _, commit := range merged {
+		byOID[commit.oid] = commit
+	}
+	matchParent := func(oid string, i int) string {
+		commit := byOID[oid]
+		if len(commit.parents) == 1 && commit.tree == local[i].tree && commit.authorAndMessage == local[i].authorAndMessage && byOID[commit.parents[0]].tree == local[i+1].tree {
+			return commit.parents[0]
+		}
+		return ""
+	}
+
+	// Walk back along a single ancestry path, including through merge parents
+	// from earlier PRs in a stack. Each visited commit can match at most once.
+	// At the same OID, a longer matched prefix leaves fewer commits to match.
+	seen := make(map[string]int)
+	var walk func(string, int) bool
+	walk = func(oid string, i int) bool {
+		if i == len(local)-1 {
+			return true
+		}
+		if seen[oid] >= i {
+			return false
+		}
+		seen[oid] = i
+		if parent := matchParent(oid, i); parent != "" {
+			return walk(parent, i+1)
+		}
+		for _, parent := range byOID[oid].parents {
+			if walk(parent, i) {
+				return true
+			}
+		}
+		return false
+	}
+
+	// Anchor the local tip to the PR head or a commit the API lists for it.
+	// Earlier layers can account for its ancestors, not stand in for its tip.
+	if parent := matchParent(pr.HeadRefOid, 0); parent != "" && walk(parent, 1) {
+		return true
+	}
+	for _, oid := range pr.Commits {
+		if parent := matchParent(oid, 0); parent != "" && walk(parent, 1) {
+			return true
+		}
+	}
+	return false
+}
+
+func readRestackHistory(limit int, revs ...string) []restackCommit {
+	const format = "%m%H%x00%T%x00%P%x00%an <%ae> %ai%n%B"
+	args := []string{"log", "--no-decorate", "--no-notes", "--no-show-signature", "--no-color", "--no-patch", "--encoding=none", "-z", "--format=" + format, "--max-count=" + strconv.Itoa(limit)}
+	args = append(args, revs...)
+	out, err := localHistoryCommand(append(args, "--")...).Output()
+	if err != nil {
+		return nil
+	}
+	fields := strings.Split(string(out), "\x00")
+	if len(fields)%4 != 1 || fields[len(fields)-1] != "" {
+		return nil
+	}
+	commits := make([]restackCommit, 0, len(fields)/4)
+	for i := 0; i+4 < len(fields); i += 4 {
+		markedOID := fields[i]
+		if len(markedOID) < 2 || !isCommitOID(markedOID[1:]) || !isCommitOID(fields[i+1]) {
+			return nil
+		}
+		commits = append(commits, restackCommit{
+			oid:              markedOID[1:],
+			tree:             fields[i+1],
+			parents:          strings.Fields(fields[i+2]),
+			authorAndMessage: fields[i+3],
+			boundary:         markedOID[0] == '-',
+		})
+	}
+	return commits
+}
+
+func isCommitOID(oid string) bool {
+	return (len(oid) == 40 || len(oid) == 64) && strings.IndexFunc(oid, func(r rune) bool {
+		return !(r >= '0' && r <= '9' || r >= 'a' && r <= 'f')
+	}) < 0
+}
+
+func localHistoryCommand(args ...string) *exec.Cmd {
+	cmd := exec.Command("git", args...)
+	// Git before 2.45 ignores GIT_NO_LAZY_FETCH. Disallowing all protocols
+	// also prevents those versions from contacting a promisor remote.
+	cmd.Env = append(cmd.Environ(), "GIT_NO_LAZY_FETCH=1", "GIT_ALLOW_PROTOCOL=", "GIT_NO_REPLACE_OBJECTS=1")
+	return cmd
+}

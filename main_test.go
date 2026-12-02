@@ -780,6 +780,118 @@ func TestRunDeletesBranchBehindMergedPR(t *testing.T) {
 	}
 }
 
+func TestRunSyncsRewrittenStack(t *testing.T) {
+	f := newSyncFixture(t)
+	f.upstreamGit("checkout", "--quiet", "-b", "lower")
+	writeFile(t, f.upstream, "lower.txt")
+	f.upstreamGit("add", "lower.txt")
+	f.upstreamGit("commit", "--quiet", "-m", "Add lower file")
+	lowerOld := f.sha(f.upstream, "lower")
+
+	f.upstreamGit("checkout", "--quiet", "-b", "upper")
+	writeFile(t, f.upstream, "upper.txt")
+	f.upstreamGit("add", "upper.txt")
+	f.upstreamGit("commit", "--quiet", "-m", "Add upper file")
+	f.upstreamGit("push", "--quiet", "origin", "lower", "upper")
+	f.trackRemoteBranch("lower")
+	f.trackRemoteBranch("upper")
+	upperOld := f.sha(f.local, "upper")
+
+	// Recreate the upper commit above a local change and its revert. The
+	// upper tip still has an exact content match, but its whole history does not.
+	f.localGit("checkout", "--quiet", "-b", "revert-local", "lower")
+	f.localGit("branch", "--quiet", "--set-upstream-to=origin/upper")
+	writeFile(t, f.local, "local.txt")
+	f.localGit("add", "local.txt")
+	f.localGit("commit", "--quiet", "-m", "Add local file")
+	f.localGit("revert", "--no-edit", "HEAD")
+	f.localGit("cherry-pick", upperOld)
+	revertTip := f.sha(f.local, "revert-local")
+	f.localGit("checkout", "--quiet", "main")
+
+	f.upstreamGit("checkout", "--quiet", "main")
+	f.commit(f.upstream, "Advance base without changing files")
+	f.upstreamGit("rebase", "main", "lower")
+	lowerHead := f.sha(f.upstream, "lower")
+	f.upstreamGit("checkout", "--quiet", "main")
+	f.upstreamGit("merge", "--quiet", "--no-ff", "lower")
+	f.upstreamGit("rebase", "--onto", "main", lowerOld, "upper")
+	upperRebased := f.sha(f.upstream, "upper")
+	f.commit(f.upstream, "Add a follow-up on the PR")
+	upperHead := f.sha(f.upstream, "upper")
+	f.upstreamGit("checkout", "--quiet", "main")
+	f.upstreamGit("merge", "--quiet", "--no-ff", "upper")
+	f.upstreamGit("push", "--quiet", "--force-with-lease", "origin", "main", "lower", "upper")
+	f.upstreamGit("push", "--quiet", "origin", "--delete", "lower", "upper")
+
+	var calls []prLookup
+	f.findMergedPRs = stubMergedPRs(map[string][]mergedPR{
+		"lower": {{Number: 10, HeadRefOid: lowerHead}},
+		"upper": {{Number: 11, HeadRefOid: upperHead, Commits: []string{upperRebased, upperHead}}},
+	}, &calls)
+	for _, dryRun := range []bool{true, false} {
+		var args []string
+		verb := "Deleted"
+		if dryRun {
+			verb = "Would delete"
+			args = append(args, "--dry-run")
+		}
+		res := f.sync(args...)
+		if res.err != nil {
+			t.Fatalf("run() error: %v", res.err)
+		}
+		assertContains(t, "stdout", res.stdout, fmt.Sprintf("%s branch lower (was %s, merged via #10).", verb, lowerOld[:7]))
+		assertContains(t, "stdout", res.stdout, fmt.Sprintf("%s branch upper (was %s, merged via #11).", verb, upperOld[:7]))
+		assertContains(t, "stderr", res.stderr, "no merged pull request matches it; not deleted")
+		f.assertBranchAt("revert-local", revertTip)
+		if dryRun {
+			f.assertBranchAt("lower", lowerOld)
+			f.assertBranchAt("upper", upperOld)
+		} else if f.localBranchExists("lower") || f.localBranchExists("upper") {
+			t.Error("a merged branch still exists")
+		}
+	}
+}
+
+func TestRunKeepsRewrittenBranchWithoutMergedHead(t *testing.T) {
+	f := newSyncFixture(t)
+	f.upstreamGit("checkout", "--quiet", "-b", "feature")
+	writeFile(t, f.upstream, "feature.txt")
+	f.upstreamGit("add", "feature.txt")
+	f.upstreamGit("commit", "--quiet", "-m", "Add feature file")
+	f.upstreamGit("push", "--quiet", "origin", "feature")
+	f.trackRemoteBranch("feature")
+	tip := f.sha(f.local, "feature")
+
+	f.upstreamGit("checkout", "--quiet", "main")
+	f.commit(f.upstream, "Advance base without changing files")
+	f.upstreamGit("rebase", "main", "feature")
+	head := f.sha(f.upstream, "feature")
+	f.upstreamGit("checkout", "--quiet", "main")
+	f.upstreamGit("merge", "--quiet", "--squash", "feature")
+	f.upstreamGit("commit", "--quiet", "-m", "Squash feature")
+	f.upstreamGit("push", "--quiet", "origin", "main")
+	f.deleteRemoteBranch("feature")
+
+	var calls []prLookup
+	f.findMergedPRs = stubMergedPRs(map[string][]mergedPR{
+		"feature": {{Number: 12, HeadRefOid: head, Commits: []string{head}}},
+	}, &calls)
+	for _, headPresent := range []bool{false, true} {
+		if headPresent {
+			// The rewritten commit exists locally, but only the squash
+			// commit is in main. This is still insufficient proof.
+			f.localGit("fetch", "--quiet", f.upstream, "feature")
+		}
+		res := f.sync()
+		if res.err != nil {
+			t.Fatalf("run() error: %v", res.err)
+		}
+		assertContains(t, "stderr", res.stderr, "no merged pull request matches it; not deleted")
+		f.assertBranchAt("feature", tip)
+	}
+}
+
 // TestRunKeepsBranchWithCommitsAddedAfterMerge checks that a branch with
 // commits on top of a merged pull request's head is kept, and that the
 // warning names the pull request and counts the added commits.

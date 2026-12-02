@@ -50,16 +50,17 @@ Run `gh sync` anywhere inside a git repository.
 
 ### Merged branches
 
-A branch whose upstream was deleted counts as merged when either is true:
+A branch whose upstream was deleted counts as merged when any of these conditions is true:
 
 - All its commits are in the main remote's default branch.
 - Its tip is the head, or one of the last 100 commits, of a merged pull request. This covers squash and rebase merges, and a branch left behind its pull request by GitHub's "Update branch".
+- Its linear history was rebased onto a base with the same file contents, and the PR head is in the default branch. If the new base has different file contents, this check does not match. For a stacked PR, the lower PR must also land via a merge commit.
 
 Pull requests are looked up with `gh api graphql`, only for github.com, `*.ghe.com`, `GH_HOST` and hosts logged in to with `gh auth login`. If the lookup fails, the branches that depend on it are kept.
 
 ### Safety
 
-- gh-sync never merges, rebases, force-updates or pushes. A branch with local-only commits is always kept.
+- gh-sync never merges, rebases, force-updates or pushes. It keeps a branch if it cannot account for all its commits.
 - Only a branch whose upstream git pruned (`[gone]`) can be deleted; a branch that never had an upstream never is.
 - If the branch to delete is checked out, gh-sync first switches to the default branch.
 - A branch checked out in [another worktree](#other-worktrees) is never updated, and is deleted only with `--remove-worktrees`.

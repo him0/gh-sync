@@ -77,7 +77,7 @@ func newColorConfig(enabled bool) colorConfig {
 // making them. fetch still runs so the report reflects the remote's state.
 //
 // findMergedPRs looks up merged pull requests for gone branches whose commits
-// are not in the default branch (squash or rebase merges). Tests stub it.
+// are not in the default branch. Tests stub it.
 //
 // sshHosts caches the host names resolved with `ssh -G`, so ssh runs at most
 // once per host per sync. ghHosts does the same for checkGhHost.
@@ -160,10 +160,9 @@ type mergedPR struct {
 // mergedPRFinder returns, for each name in heads, the pull requests merged
 // into base in remote's repository from a branch with that name. Branch names
 // are matched without an owner, so pull requests opened from forks are
-// included; the caller only accepts one that contains the local tip (see
-// matchMergedPR). An error means the lookup could not be done (gh missing or
-// not authenticated, a remote that is not on GitHub, an API error, a
-// timeout).
+// included. The caller checks the local commits before accepting a match
+// (see matchMergedPR). An error means the lookup could not be done (gh missing
+// or not authenticated, a non-GitHub remote, an API error, or a timeout).
 type mergedPRFinder func(cfg runConfig, remote Remote, base string, heads []string) (map[string][]mergedPR, error)
 
 func main() {
@@ -350,7 +349,7 @@ func run(args []string, findMergedPRs mergedPRFinder) error {
 	// Gone branches whose commits are not in the default branch are looked
 	// up together, so the number of gh requests doesn't grow with them.
 	if len(candidates) > 0 {
-		matches := lookupMergedPRs(cfg, remote, defaultBranch, candidates)
+		matches := lookupMergedPRs(cfg, remote, defaultBranch, fullDefaultBranch, candidates)
 		for _, c := range candidates {
 			m := matches[c.branch]
 			if m.outcome != prMerged {
@@ -979,8 +978,8 @@ func processBranch(cfg runConfig, b localBranch, remoteRefs map[string]bool, rem
 		return err
 	}
 	if ahead != 0 {
-		// The commits are not in the default branch, which is also the case
-		// after a squash or rebase merge.
+		// A merged pull request can account for commits rewritten by a
+		// squash, rebase, or force-push.
 		*candidates = append(*candidates, squashCandidate{branch: branch, tip: b.tip, worktreePath: b.worktreePath, ahead: ahead})
 		return nil
 	}
@@ -1246,8 +1245,8 @@ func checkoutDefaultBranchArgs(remoteName, defaultBranch string) []string {
 }
 
 // squashCandidate is a gone branch whose commits are not in the default
-// branch. It is deleted only if a pull request merged into the default branch
-// contains its tip (see matchMergedPR).
+// branch. It is deleted only if a merged pull request accounts for its
+// commits (see matchMergedPR).
 type squashCandidate struct {
 	branch       string
 	tip          string
@@ -1259,11 +1258,11 @@ type squashCandidate struct {
 type prOutcome int
 
 const (
-	// prNoMatch: no merged pull request contains the tip or has a head that
-	// is an ancestor of it. The branch is kept.
+	// prNoMatch: no merged pull request accounts for the branch's commits
+	// or has a head that is an ancestor of its tip. The branch is kept.
 	prNoMatch prOutcome = iota
-	// prMerged: the tip is the head or one of the commits of a merged pull
-	// request. The branch is deleted.
+	// prMerged: a merged pull request contains the tip or accounts for
+	// the rewritten commits. The branch is deleted.
 	prMerged
 	// prCommitsAdded: the tip descends from the head of a merged pull
 	// request, so commits were added locally after the merge. The branch is
@@ -1291,7 +1290,7 @@ const mergedPRChunkSize = 50
 // so the reason precedes the per-branch warnings the caller prints. A branch
 // whose upstream name can't be read is only reported with --verbose: that is
 // a problem with the branch's config, not with the lookup as a whole.
-func lookupMergedPRs(cfg runConfig, remote Remote, base string, candidates []squashCandidate) map[string]prMatch {
+func lookupMergedPRs(cfg runConfig, remote Remote, base, defaultRef string, candidates []squashCandidate) map[string]prMatch {
 	// The upstream ref is gone, so @{upstream} can't be resolved; the branch
 	// name on the remote (which may differ from the local name) is still in
 	// branch.<name>.merge. Two local branches may track the same one.
@@ -1342,7 +1341,7 @@ func lookupMergedPRs(cfg runConfig, remote Remote, base string, candidates []squ
 			matches[c.branch] = prMatch{outcome: prLookupFailed}
 			continue
 		}
-		matches[c.branch] = matchMergedPR(prs, c.tip)
+		matches[c.branch] = matchMergedPR(prs, c, defaultRef)
 	}
 	return matches
 }
@@ -1374,16 +1373,22 @@ func upstreamBranchName(branch string) (string, error) {
 // Otherwise, a pull request whose head is an ancestor of tip means commits
 // were added locally after the merge; the first such pull request is
 // reported. A merged match on any pull request wins over that.
-func matchMergedPR(prs []mergedPR, tip string) prMatch {
+//
+// A branch with no SHA match can still have an equivalent history if the
+// pull request was rebased and force-pushed before it merged.
+func matchMergedPR(prs []mergedPR, c squashCandidate, defaultRef string) prMatch {
 	for _, pr := range prs {
-		if pr.HeadRefOid == tip || slices.Contains(pr.Commits, tip) {
+		if pr.HeadRefOid == c.tip || slices.Contains(pr.Commits, c.tip) {
 			return prMatch{outcome: prMerged, number: pr.Number}
 		}
 	}
 	for _, pr := range prs {
-		if added := commitsAddedAfter(pr.HeadRefOid, tip); added > 0 {
+		if added := commitsAddedAfter(pr.HeadRefOid, c.tip); added > 0 {
 			return prMatch{outcome: prCommitsAdded, number: pr.Number, added: added}
 		}
+	}
+	if number := matchRewrittenPR(prs, c, defaultRef); number != 0 {
+		return prMatch{outcome: prMerged, number: number}
 	}
 	return prMatch{outcome: prNoMatch}
 }
@@ -1392,21 +1397,16 @@ func matchMergedPR(prs []mergedPR, tip string) prMatch {
 // when head is not an ancestor of tip. A head that is missing locally can't
 // be an ancestor of tip, and is not fetched to find out.
 func commitsAddedAfter(head, tip string) int {
-	// head comes from the API response: don't let git read it as an option.
-	if head == "" || strings.HasPrefix(head, "-") {
+	if !isCommitOID(head) {
 		return 0
 	}
-	// In a partial clone, asking for a missing object makes git fetch it
-	// from the promisor remote; GIT_NO_LAZY_FETCH (Git 2.45+) prevents that.
-	exists := exec.Command("git", "cat-file", "-e", head+"^{commit}")
-	exists.Env = append(os.Environ(), "GIT_NO_LAZY_FETCH=1")
-	if exists.Run() != nil {
+	if localHistoryCommand("cat-file", "-e", head+"^{commit}").Run() != nil {
 		return 0
 	}
-	if exec.Command("git", "merge-base", "--is-ancestor", head, tip).Run() != nil {
+	if localHistoryCommand("merge-base", "--is-ancestor", head, tip).Run() != nil {
 		return 0
 	}
-	output, err := gitOutput("rev-list", "--count", head+".."+tip, "--")
+	output, err := localHistoryCommand("rev-list", "--count", head+".."+tip, "--").Output()
 	if err != nil {
 		return 0
 	}
