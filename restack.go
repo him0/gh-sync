@@ -126,7 +126,7 @@ func readRestackHistory(limit int, revs ...string) []restackCommit {
 
 func isCommitOID(oid string) bool {
 	return (len(oid) == 40 || len(oid) == 64) && strings.IndexFunc(oid, func(r rune) bool {
-		return !(r >= '0' && r <= '9' || r >= 'a' && r <= 'f')
+		return (r < '0' || r > '9') && (r < 'a' || r > 'f')
 	}) < 0
 }
 
