@@ -1054,6 +1054,78 @@ func TestResolveGitHubHostWithoutSSH(t *testing.T) {
 			t.Errorf("resolveGitHubHost(%+v) = %q, want %q", tt.repo, got, tt.want)
 		}
 	}
+	// A failed lookup is cached too, so ssh is run at most once per host.
+	if got, ok := cfg.sshHosts["ssh.github.com"]; !ok || got != "github.com" {
+		t.Errorf("sshHosts[%q] = %q (cached %v), want %q", "ssh.github.com", got, ok, "github.com")
+	}
+}
+
+// TestResolveGitHubHostNotesSSHFailure checks that --verbose explains why an
+// SSH host was not resolved, and says nothing for a host already resolved.
+func TestResolveGitHubHostNotesSSHFailure(t *testing.T) {
+	t.Setenv("PATH", "")
+	cfg := runConfig{verbose: true, sshHosts: map[string]string{"github-work": "github.com"}}
+	stderr := captureStderr(t, func() {
+		resolveGitHubHost(cfg, gitHubRepo{host: "gh443", ssh: true})
+		resolveGitHubHost(cfg, gitHubRepo{host: "github-work", ssh: true})
+	})
+	assertContains(t, "stderr", stderr, "note: couldn't resolve SSH host 'gh443': ")
+	assertNotContains(t, "stderr", stderr, "github-work")
+}
+
+// captureStderr returns what fn writes to os.Stderr. Tests using it must not
+// call t.Parallel.
+func captureStderr(t *testing.T, fn func()) string {
+	t.Helper()
+	file, err := os.CreateTemp(t.TempDir(), "stderr")
+	if err != nil {
+		t.Fatal(err)
+	}
+	orig := os.Stderr
+	os.Stderr = file
+	defer func() { os.Stderr = orig }()
+	fn()
+	if _, err := file.Seek(0, io.SeekStart); err != nil {
+		t.Fatal(err)
+	}
+	b, err := io.ReadAll(file)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := file.Close(); err != nil {
+		t.Fatal(err)
+	}
+	return string(b)
+}
+
+func TestNoColorSet(t *testing.T) {
+	for _, tt := range []struct {
+		value string
+		want  bool
+	}{
+		{"1", true},
+		{"", false}, // per no-color.org an empty value does not count
+	} {
+		t.Setenv("NO_COLOR", tt.value)
+		if got := noColorSet(); got != tt.want {
+			t.Errorf("noColorSet() with NO_COLOR=%q = %v, want %v", tt.value, got, tt.want)
+		}
+	}
+}
+
+// TestLookupMergedPRsSkipsEmptyRequest checks that no request is made when no
+// candidate's upstream name can be read.
+func TestLookupMergedPRsSkipsEmptyRequest(t *testing.T) {
+	t.Chdir(setupTestRepo(t))
+	var calls []prLookup
+	cfg := runConfig{findMergedPRs: stubMergedPRs(nil, &calls), report: &syncReport{}}
+	got := lookupMergedPRs(cfg, Remote{Name: "origin"}, "main", []squashCandidate{{branch: "no-upstream"}})
+	if len(calls) != 0 {
+		t.Errorf("findMergedPRs calls = %+v, want none", calls)
+	}
+	if got["no-upstream"].outcome != prLookupFailed {
+		t.Errorf("outcome = %v, want prLookupFailed", got["no-upstream"].outcome)
+	}
 }
 
 func TestParseGitHubURL(t *testing.T) {
@@ -1228,6 +1300,26 @@ func TestRunColorsWarnings(t *testing.T) {
 			}
 			assertContains(t, "stderr", res.stderr, tt.want)
 			if tt.color == "never" {
+				assertNotContains(t, "stderr", res.stderr, "\033[")
+			}
+		})
+	}
+}
+
+// TestRunColorsVerboseCommands checks that --verbose shows the commands it
+// runs in magenta only when stderr is colored.
+func TestRunColorsVerboseCommands(t *testing.T) {
+	for _, color := range []string{"always", "never"} {
+		t.Run(color, func(t *testing.T) {
+			f := newSyncFixture(t)
+			res := f.sync("--verbose", "--color="+color)
+			if res.err != nil {
+				t.Fatalf("run() error: %v", res.err)
+			}
+			if color == "always" {
+				assertContains(t, "stderr", res.stderr, "\033[35m$ git fetch ")
+			} else {
+				assertContains(t, "stderr", res.stderr, "$ git fetch ")
 				assertNotContains(t, "stderr", res.stderr, "\033[")
 			}
 		})
@@ -1853,11 +1945,12 @@ func TestRunFastForwardsByNameWithoutUpstreamConfig(t *testing.T) {
 	before := f.sha(f.local, "feature")
 	f.advanceUpstream("feature", "feature-2")
 
-	res := f.sync()
+	res := f.sync("--verbose")
 	if res.err != nil {
 		t.Fatalf("run() error: %v", res.err)
 	}
 	assertContains(t, "stdout", res.stdout, fmt.Sprintf("Updated branch feature (was %s).", shortSHA(before)))
+	assertContains(t, "stderr", res.stderr, "note: 'feature' has no upstream config; matching by name against origin/feature\n")
 	if got, want := f.sha(f.local, "feature"), f.sha(f.upstream, "feature"); got != want {
 		t.Errorf("local feature = %s, want %s", got, want)
 	}
@@ -2055,6 +2148,8 @@ func TestRunWorktreeSummaryFromLinkedWorktree(t *testing.T) {
 	assertContains(t, "stderr", res.stderr, "note: 2 branches checked out in other worktrees are behind their upstream; not updated\n"+
 		"  behind   "+filepath.Join(".worktrees", "behind")+"\n"+
 		"  main     "+mainWorktree+"\n")
+	// No merged branch was skipped, so there is no "not deleted" summary.
+	assertNotContains(t, "stderr", res.stderr, "not deleted")
 }
 
 // TestRunRemoveWorktrees checks that --remove-worktrees removes the clean
@@ -2543,6 +2638,10 @@ func TestCheckGhHost(t *testing.T) {
 		cfg := runConfig{ghHosts: make(map[string]bool)}
 		if err := checkGhHost(cfg, tt.host); (err != nil) != tt.wantErr {
 			t.Errorf("checkGhHost(%q) error = %v, wantErr %v", tt.host, err, tt.wantErr)
+		}
+		// The answer is cached, so gh is asked at most once per host.
+		if allowed, ok := cfg.ghHosts[tt.host]; !ok || allowed == tt.wantErr {
+			t.Errorf("ghHosts[%q] = %v (cached %v), want %v", tt.host, allowed, ok, !tt.wantErr)
 		}
 	}
 
