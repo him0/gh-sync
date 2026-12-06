@@ -1700,10 +1700,10 @@ const sshTimeout = 5 * time.Second
 // credentials for, so the real host name is read from `ssh -G`. Other remotes,
 // and SSH remotes ssh can't resolve, keep the URL's host.
 func resolveGitHubHost(cfg runConfig, repo gitHubRepo) string {
-	if !repo.ssh {
-		return repo.host
-	}
 	host := repo.host
+	if !repo.ssh {
+		return host
+	}
 	if resolved, ok := cfg.sshHosts[host]; ok {
 		return resolved
 	}

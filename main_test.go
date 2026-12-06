@@ -1540,12 +1540,12 @@ func TestUsageTextListsAllFlags(t *testing.T) {
 		if !ok {
 			continue
 		}
-		fields := strings.Fields(rest)
-		if len(fields) == 0 || strings.HasPrefix(rest, " ") {
+		name, _, _ := strings.Cut(rest, " ")
+		if name == "" {
 			t.Errorf("usageText line %q starts with -- but names no flag", line)
 			continue
 		}
-		documented[fields[0]] = true
+		documented[name] = true
 	}
 	fs.VisitAll(func(f *flag.Flag) {
 		if !documented[f.Name] {
