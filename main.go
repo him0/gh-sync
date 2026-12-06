@@ -179,29 +179,36 @@ func main() {
 	os.Exit(1)
 }
 
-func run(args []string, findMergedPRs mergedPRFinder) error {
+// options holds the command-line flags of one run.
+type options struct {
+	verbose         bool
+	dryRun          bool
+	removeWorktrees bool
+	color           string
+	remote          string
+	exclude         stringList
+	showVersion     bool
+}
+
+// newFlagSet returns the FlagSet run parses args with. The usage text is
+// printed by printUsage instead of by flag, so Parse can choose the stream:
+// see run.
+func newFlagSet(o *options) *flag.FlagSet {
 	fs := flag.NewFlagSet("gh-sync", flag.ContinueOnError)
-	var (
-		verbose     bool
-		dryRun      bool
-		removeFlag  bool
-		colorFlag   string
-		remoteFlag  string
-		excludeFlag stringList
-		showVersion bool
-	)
-	fs.BoolVar(&verbose, "verbose", false, "verbose output")
-	fs.BoolVar(&dryRun, "dry-run", false, "show what would be updated or deleted without changing branches")
-	fs.BoolVar(&removeFlag, "remove-worktrees", false, "remove the clean worktree of a branch to delete, then delete the branch")
-	fs.StringVar(&colorFlag, "color", "auto", "colorize output (always, never, auto)")
-	fs.StringVar(&remoteFlag, "remote", "", "sync against this remote instead of the automatically chosen one")
-	fs.Var(&excludeFlag, "exclude", "skip local branches matching this glob (repeatable)")
-	fs.BoolVar(&showVersion, "version", false, "print version and exit")
-	// fs.Parse calls fs.Usage both for --help and for parse errors, so it
-	// cannot tell which stream to use. Print the usage after Parse instead:
-	// to stdout when help was requested (so `gh sync --help | less` works)
-	// and to stderr for usage errors.
+	fs.BoolVar(&o.verbose, "verbose", false, "verbose output")
+	fs.BoolVar(&o.dryRun, "dry-run", false, "show what would be updated or deleted without changing branches")
+	fs.BoolVar(&o.removeWorktrees, "remove-worktrees", false, "remove the clean worktree of a branch to delete, then delete the branch")
+	fs.StringVar(&o.color, "color", "auto", "colorize output (always, never, auto)")
+	fs.StringVar(&o.remote, "remote", "", "sync against this remote instead of the automatically chosen one")
+	fs.Var(&o.exclude, "exclude", "skip local branches matching this glob (repeatable)")
+	fs.BoolVar(&o.showVersion, "version", false, "print version and exit")
 	fs.Usage = func() {}
+	return fs
+}
+
+func run(args []string, findMergedPRs mergedPRFinder) error {
+	var opts options
+	fs := newFlagSet(&opts)
 	if err := fs.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
 			printUsage(os.Stdout)
@@ -219,25 +226,25 @@ func run(args []string, findMergedPRs mergedPRFinder) error {
 		return fmt.Errorf("unexpected argument: %q", fs.Arg(0))
 	}
 
-	if showVersion {
+	if opts.showVersion {
 		fmt.Printf("gh-sync version %s\n", version)
 		return nil
 	}
 
-	switch colorFlag {
+	switch opts.color {
 	case "always", "never", "auto":
 	default:
-		fmt.Fprintf(os.Stderr, "fatal: invalid --color value: %q (must be one of: always, never, auto)\n", colorFlag)
-		return fmt.Errorf("invalid --color value: %q", colorFlag)
+		fmt.Fprintf(os.Stderr, "fatal: invalid --color value: %q (must be one of: always, never, auto)\n", opts.color)
+		return fmt.Errorf("invalid --color value: %q", opts.color)
 	}
 
 	noColor := noColorSet()
 	stderrIsTerminal := isTerminal(os.Stderr.Fd())
 	cfg := runConfig{
-		stdoutColors:  newColorConfig(colorizeOutput(colorFlag, isTerminal(os.Stdout.Fd()), noColor)),
-		stderrColors:  newColorConfig(colorizeOutput(colorFlag, stderrIsTerminal, noColor)),
-		verbose:       verbose,
-		dryRun:        dryRun,
+		stdoutColors:  newColorConfig(colorizeOutput(opts.color, isTerminal(os.Stdout.Fd()), noColor)),
+		stderrColors:  newColorConfig(colorizeOutput(opts.color, stderrIsTerminal, noColor)),
+		verbose:       opts.verbose,
+		dryRun:        opts.dryRun,
 		findMergedPRs: findMergedPRs,
 		sshHosts:      make(map[string]string),
 		ghHosts:       make(map[string]bool),
@@ -249,7 +256,7 @@ func run(args []string, findMergedPRs mergedPRFinder) error {
 		return err
 	}
 
-	excludes, err := getExcludePatterns(excludeFlag)
+	excludes, err := getExcludePatterns(opts.exclude)
 	if err != nil {
 		printError(cfg.stderrColors, "fatal: %s", err.Error())
 		return err
@@ -261,15 +268,15 @@ func run(args []string, findMergedPRs mergedPRFinder) error {
 			removeGiven = true
 		}
 	})
-	cfg.removeWorktrees, err = getRemoveWorktrees(removeFlag, removeGiven)
+	cfg.removeWorktrees, err = getRemoveWorktrees(opts.removeWorktrees, removeGiven)
 	if err != nil {
 		printError(cfg.stderrColors, "fatal: %s", err.Error())
 		return err
 	}
 
-	remote, remotes, err := getMainRemote(remoteFlag)
+	remote, remotes, err := getMainRemote(opts.remote)
 	if err != nil {
-		printError(cfg.stderrColors, "%s", err.Error())
+		printError(cfg.stderrColors, "fatal: %s", err.Error())
 		return err
 	}
 	if err := checkRemoteName(remote.Name); err != nil {
@@ -343,7 +350,7 @@ func run(args []string, findMergedPRs mergedPRFinder) error {
 	// Gone branches whose commits are not in the default branch are looked
 	// up together, so the number of gh requests doesn't grow with them.
 	if len(candidates) > 0 {
-		matches := lookupMergedPRs(cfg, *remote, defaultBranch, candidates)
+		matches := lookupMergedPRs(cfg, remote, defaultBranch, candidates)
 		for _, c := range candidates {
 			m := matches[c.branch]
 			if m.outcome != prMerged {
@@ -582,50 +589,50 @@ func checkGitRepo() error {
 // getMainRemote returns the remote named name, or when name is empty the
 // first of upstream, github and origin that exists, else the first remote.
 // It also returns all remotes.
-func getMainRemote(name string) (*Remote, []Remote, error) {
+func getMainRemote(name string) (Remote, []Remote, error) {
 	// Priority order: upstream, github, origin, others
 	priorityOrder := []string{"upstream", "github", "origin"}
 
 	remotes, err := getRemotes()
 	if err != nil {
-		return nil, nil, err
+		return Remote{}, nil, err
 	}
 
 	if name != "" {
 		for _, remote := range remotes {
 			if remote.Name == name {
-				return &remote, remotes, nil
+				return remote, remotes, nil
 			}
 		}
-		return nil, nil, fmt.Errorf("fatal: no such remote '%s'", name)
+		return Remote{}, nil, fmt.Errorf("no such remote '%s'", name)
 	}
 
 	if len(remotes) == 0 {
-		return nil, nil, fmt.Errorf("no git remotes found")
+		return Remote{}, nil, errors.New("no git remotes found")
 	}
 
 	// Check priority remotes first
 	for _, priority := range priorityOrder {
 		for _, remote := range remotes {
 			if remote.Name == priority {
-				return &remote, remotes, nil
+				return remote, remotes, nil
 			}
 		}
 	}
 
 	// Return first remote if no priority match
-	return &remotes[0], remotes, nil
+	return remotes[0], remotes, nil
 }
 
 func getRemotes() ([]Remote, error) {
-	output, err := gitOutput("remote", "-v")
+	output, stderr, err := gitOutputC("remote", "-v")
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("couldn't list remotes: %s", gitReason(stderr, err))
 	}
 
 	seen := make(map[string]bool)
 	var remotes []Remote
-	lines := strings.Split(strings.TrimSpace(string(output)), "\n")
+	lines := strings.Split(strings.TrimSpace(output), "\n")
 
 	for _, line := range lines {
 		name, url, ok := parseFetchRemoteLine(line)
@@ -656,7 +663,7 @@ func parseFetchRemoteLine(line string) (name, url string, ok bool) {
 	return "", "", false
 }
 
-func getDefaultBranch(remote *Remote) (string, error) {
+func getDefaultBranch(remote Remote) (string, error) {
 	// Try to get symbolic ref for remote HEAD first. The ref it points at may
 	// have been pruned (e.g. the default branch was renamed on the remote, and
 	// `git fetch --prune` does not update HEAD), so it is only trusted when the
@@ -867,7 +874,7 @@ func parseTrack(track string) (ahead, behind int, gone bool, err error) {
 //
 // A gone branch whose commits are not in the default branch is appended to
 // candidates instead; run() decides on those after a pull request lookup.
-func processBranch(cfg runConfig, b localBranch, remoteRefs map[string]bool, remote *Remote, fetched map[string]bool, branchToRemote map[string]string, currentBranch *string, defaultBranch, fullDefaultBranch string, candidates *[]squashCandidate) error {
+func processBranch(cfg runConfig, b localBranch, remoteRefs map[string]bool, remote Remote, fetched map[string]bool, branchToRemote map[string]string, currentBranch *string, defaultBranch, fullDefaultBranch string, candidates *[]squashCandidate) error {
 	branch := b.name
 	fullBranch := fmt.Sprintf("refs/heads/%s", branch)
 	sameName := fmt.Sprintf("refs/remotes/%s/%s", remote.Name, branch)
@@ -1448,7 +1455,7 @@ func findMergedPRsWithGh(cfg runConfig, remote Remote, base string, heads []stri
 	if err != nil {
 		return nil, err
 	}
-	repo.host = resolveGitHubHost(cfg, remote.URL, repo.host)
+	repo.host = resolveGitHubHost(cfg, repo)
 	if err := checkGhHost(cfg, repo.host); err != nil {
 		return nil, err
 	}
@@ -1582,31 +1589,37 @@ type gitHubRepo struct {
 	host  string
 	owner string
 	name  string
+	// ssh reports that the remote URL uses SSH, so host may be an alias from
+	// ~/.ssh/config that has to be resolved with `ssh -G`.
+	ssh bool
 }
 
 // scpLikeURLRe matches scp-like git URLs such as git@github.com:owner/repo.git.
 var scpLikeURLRe = regexp.MustCompile(`^(?:[^@/]+@)?([^/:]+):(.+)$`)
 
 // parseGitHubURL extracts host, owner and repository name from a remote URL
-// in https, ssh, git or scp-like form. Local paths and URLs whose path is not
-// exactly "<owner>/<repo>" are rejected. Whether the host is actually a GitHub
-// host is decided by checkGhHost.
+// in https, ssh (including git+ssh and ssh+git), git or scp-like form. Local
+// paths and URLs whose path is not exactly "<owner>/<repo>" are rejected.
+// Whether the host is actually a GitHub host is decided by checkGhHost.
 func parseGitHubURL(raw string) (gitHubRepo, error) {
 	var host, path string
+	var ssh bool
 	if strings.Contains(raw, "://") {
 		u, err := url.Parse(raw)
 		if err != nil {
 			return gitHubRepo{}, err
 		}
 		switch u.Scheme {
-		case "https", "http", "ssh", "git":
+		case "https", "http", "git":
+		case "ssh", "git+ssh", "ssh+git":
+			ssh = true
 		default:
 			return gitHubRepo{}, fmt.Errorf("not a GitHub repository URL: %q", raw)
 		}
 		host, path = u.Hostname(), u.Path
 	} else if m := scpLikeURLRe.FindStringSubmatch(raw); m != nil && len(m[1]) > 1 {
 		// A one-letter "host" is a Windows drive (C:/repo or C:\repo).
-		host, path = m[1], m[2]
+		host, path, ssh = m[1], m[2], true
 	} else {
 		return gitHubRepo{}, fmt.Errorf("not a GitHub repository URL: %q", raw)
 	}
@@ -1614,7 +1627,7 @@ func parseGitHubURL(raw string) (gitHubRepo, error) {
 	if host == "" || len(parts) != 2 || parts[0] == "" || parts[1] == "" {
 		return gitHubRepo{}, fmt.Errorf("not a GitHub repository URL: %q", raw)
 	}
-	return gitHubRepo{host: host, owner: parts[0], name: parts[1]}, nil
+	return gitHubRepo{host: host, owner: parts[0], name: parts[1], ssh: ssh}, nil
 }
 
 // ghTokenEnvVars are the environment variables gh reads a token from.
@@ -1681,14 +1694,14 @@ func withoutEnvVars(env, names []string) []string {
 // sshTimeout bounds `ssh -G`, which only reads the SSH config.
 const sshTimeout = 5 * time.Second
 
-// resolveGitHubHost returns the host to pass to gh for a remote whose URL
-// names host. For an SSH remote the host may be an alias from ~/.ssh/config
-// (Host github-work / HostName github.com) or ssh.github.com (SSH over port
-// 443), neither of which gh has credentials for, so the real host name is
-// read from `ssh -G`. Other remotes, and SSH remotes ssh can't resolve, keep
-// host.
-func resolveGitHubHost(cfg runConfig, rawURL, host string) string {
-	if !isSSHURL(rawURL) {
+// resolveGitHubHost returns the host to pass to gh for repo. For an SSH remote
+// the host may be an alias from ~/.ssh/config (Host github-work / HostName
+// github.com) or ssh.github.com (SSH over port 443), neither of which gh has
+// credentials for, so the real host name is read from `ssh -G`. Other remotes,
+// and SSH remotes ssh can't resolve, keep the URL's host.
+func resolveGitHubHost(cfg runConfig, repo gitHubRepo) string {
+	host := repo.host
+	if !repo.ssh {
 		return host
 	}
 	if resolved, ok := cfg.sshHosts[host]; ok {
@@ -1734,20 +1747,6 @@ func sshResolvedHost(host string, sshOutput []byte, sshErr error) string {
 		return "github.com"
 	}
 	return resolved
-}
-
-// isSSHURL reports whether a remote URL uses SSH: ssh:// (or git+ssh://,
-// ssh+git://) or the scp-like form host:path.
-func isSSHURL(raw string) bool {
-	if scheme, _, ok := strings.Cut(raw, "://"); ok {
-		switch scheme {
-		case "ssh", "git+ssh", "ssh+git":
-			return true
-		}
-		return false
-	}
-	m := scpLikeURLRe.FindStringSubmatch(raw)
-	return m != nil && len(m[1]) > 1
 }
 
 // refExists reports whether the full ref name exists.
