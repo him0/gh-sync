@@ -1294,7 +1294,7 @@ func lookupMergedPRs(cfg runConfig, remote Remote, base string, candidates []squ
 	for _, c := range candidates {
 		head, err := upstreamBranchName(c.branch)
 		if err != nil {
-			printVerboseNote(cfg, "couldn't look up a merged pull request for '%s': %s", c.branch, err.Error())
+			printVerboseNote(cfg, "couldn't look up a merged pull request for '%s': %s", c.branch, err)
 			continue
 		}
 		headOf[c.branch] = head
@@ -1704,7 +1704,7 @@ func resolveGitHubHost(cfg runConfig, rawURL, host string) string {
 		cancel()
 	}
 	if err != nil {
-		printVerboseNote(cfg, "couldn't resolve SSH host '%s': %s", host, err.Error())
+		printVerboseNote(cfg, "couldn't resolve SSH host '%s': %s", host, err)
 	}
 	resolved := sshResolvedHost(host, out, err)
 	if cfg.sshHosts != nil {
@@ -1864,10 +1864,10 @@ func printNotice(format string, args ...any) {
 	fmt.Fprintf(os.Stderr, "note: %s\n", fmt.Sprintf(format, args...))
 }
 
-// printVerboseNote prints "note: <message>" to stderr with --verbose only: details
-// about a single branch that was skipped.
+// printVerboseNote is printNotice with --verbose only: details such as why a
+// branch was skipped or a lookup fell back.
 func printVerboseNote(cfg runConfig, format string, args ...any) {
 	if cfg.verbose {
-		fmt.Fprintf(os.Stderr, "note: %s\n", fmt.Sprintf(format, args...))
+		printNotice(format, args...)
 	}
 }
