@@ -1041,16 +1041,17 @@ func TestResolveGitHubHostWithoutSSH(t *testing.T) {
 	t.Setenv("PATH", "")
 	cfg := runConfig{sshHosts: map[string]string{"github-work": "github.com"}}
 	tests := []struct {
-		url, host, want string
+		repo gitHubRepo
+		want string
 	}{
-		{"https://ssh.github.com/org/repo.git", "ssh.github.com", "ssh.github.com"},
-		{"github-work:org/repo.git", "github-work", "github.com"},                     // cached
-		{"ssh://git@ssh.github.com:443/org/repo.git", "ssh.github.com", "github.com"}, // ssh fails, mapped
-		{"-oProxyCommand=x:org/repo.git", "-oProxyCommand=x", "-oProxyCommand=x"},
+		{gitHubRepo{host: "ssh.github.com"}, "ssh.github.com"},
+		{gitHubRepo{host: "github-work", ssh: true}, "github.com"},    // cached
+		{gitHubRepo{host: "ssh.github.com", ssh: true}, "github.com"}, // ssh fails, mapped
+		{gitHubRepo{host: "-oProxyCommand=x", ssh: true}, "-oProxyCommand=x"},
 	}
 	for _, tt := range tests {
-		if got := resolveGitHubHost(cfg, tt.url, tt.host); got != tt.want {
-			t.Errorf("resolveGitHubHost(%q, %q) = %q, want %q", tt.url, tt.host, got, tt.want)
+		if got := resolveGitHubHost(cfg, tt.repo); got != tt.want {
+			t.Errorf("resolveGitHubHost(%+v) = %q, want %q", tt.repo, got, tt.want)
 		}
 	}
 }
@@ -1061,14 +1062,17 @@ func TestParseGitHubURL(t *testing.T) {
 		want    gitHubRepo
 		wantErr bool
 	}{
-		{url: "https://github.com/him0/gh-sync.git", want: gitHubRepo{"github.com", "him0", "gh-sync"}},
-		{url: "https://github.com/him0/gh-sync", want: gitHubRepo{"github.com", "him0", "gh-sync"}},
-		{url: "https://github.com/him0/gh-sync/", want: gitHubRepo{"github.com", "him0", "gh-sync"}},
-		{url: "https://user@ghe.example.com/org/repo.git", want: gitHubRepo{"ghe.example.com", "org", "repo"}},
-		{url: "git@github.com:him0/gh-sync.git", want: gitHubRepo{"github.com", "him0", "gh-sync"}},
-		{url: "github.com:him0/gh-sync", want: gitHubRepo{"github.com", "him0", "gh-sync"}},
-		{url: "ssh://git@github.com/him0/gh-sync.git", want: gitHubRepo{"github.com", "him0", "gh-sync"}},
-		{url: "ssh://git@ghe.example.com:2222/org/repo.git", want: gitHubRepo{"ghe.example.com", "org", "repo"}},
+		{url: "https://github.com/him0/gh-sync.git", want: gitHubRepo{host: "github.com", owner: "him0", name: "gh-sync"}},
+		{url: "https://github.com/him0/gh-sync", want: gitHubRepo{host: "github.com", owner: "him0", name: "gh-sync"}},
+		{url: "https://github.com/him0/gh-sync/", want: gitHubRepo{host: "github.com", owner: "him0", name: "gh-sync"}},
+		{url: "https://user@ghe.example.com/org/repo.git", want: gitHubRepo{host: "ghe.example.com", owner: "org", name: "repo"}},
+		{url: "git@github.com:him0/gh-sync.git", want: gitHubRepo{host: "github.com", owner: "him0", name: "gh-sync", ssh: true}},
+		{url: "github.com:him0/gh-sync", want: gitHubRepo{host: "github.com", owner: "him0", name: "gh-sync", ssh: true}},
+		{url: "ssh://git@github.com/him0/gh-sync.git", want: gitHubRepo{host: "github.com", owner: "him0", name: "gh-sync", ssh: true}},
+		{url: "ssh://git@ghe.example.com:2222/org/repo.git", want: gitHubRepo{host: "ghe.example.com", owner: "org", name: "repo", ssh: true}},
+		{url: "git+ssh://git@github.com/him0/gh-sync.git", want: gitHubRepo{host: "github.com", owner: "him0", name: "gh-sync", ssh: true}},
+		{url: "ssh+git://git@github.com/him0/gh-sync.git", want: gitHubRepo{host: "github.com", owner: "him0", name: "gh-sync", ssh: true}},
+		{url: "git://github.com/him0/gh-sync.git", want: gitHubRepo{host: "github.com", owner: "him0", name: "gh-sync"}},
 		{url: "/home/me/repos/gh-sync.git", wantErr: true},
 		{url: `C:\repos\gh-sync.git`, wantErr: true},
 		{url: "C:/repos/gh-sync.git", wantErr: true},
@@ -1522,6 +1526,35 @@ func TestRunHelp(t *testing.T) {
 	}
 	if got := f.sha(f.local, "main"); got != before {
 		t.Errorf("local main moved to %s, want it left at %s", got, before)
+	}
+}
+
+// TestUsageTextListsAllFlags keeps the hand-written usageText in sync with the
+// flags newFlagSet registers: a flag added without usage, or a usage entry for
+// a flag that no longer exists, fails the test.
+func TestUsageTextListsAllFlags(t *testing.T) {
+	fs := newFlagSet(&options{})
+	documented := make(map[string]bool)
+	for line := range strings.SplitSeq(usageText, "\n") {
+		rest, ok := strings.CutPrefix(strings.TrimSpace(line), "--")
+		if !ok {
+			continue
+		}
+		name, _, _ := strings.Cut(rest, " ")
+		if name == "" {
+			t.Errorf("usageText line %q starts with -- but names no flag", line)
+			continue
+		}
+		documented[name] = true
+	}
+	fs.VisitAll(func(f *flag.Flag) {
+		if !documented[f.Name] {
+			t.Errorf("usageText does not document --%s", f.Name)
+		}
+		delete(documented, f.Name)
+	})
+	for name := range documented {
+		t.Errorf("usageText documents --%s, which is not a flag", name)
 	}
 }
 
