@@ -1536,9 +1536,16 @@ func TestUsageTextListsAllFlags(t *testing.T) {
 	fs := newFlagSet(&options{})
 	documented := make(map[string]bool)
 	for line := range strings.SplitSeq(usageText, "\n") {
-		if rest, ok := strings.CutPrefix(strings.TrimSpace(line), "--"); ok {
-			documented[strings.Fields(rest)[0]] = true
+		rest, ok := strings.CutPrefix(strings.TrimSpace(line), "--")
+		if !ok {
+			continue
 		}
+		fields := strings.Fields(rest)
+		if len(fields) == 0 || strings.HasPrefix(rest, " ") {
+			t.Errorf("usageText line %q starts with -- but names no flag", line)
+			continue
+		}
+		documented[fields[0]] = true
 	}
 	fs.VisitAll(func(f *flag.Flag) {
 		if !documented[f.Name] {

@@ -625,14 +625,14 @@ func getMainRemote(name string) (Remote, []Remote, error) {
 }
 
 func getRemotes() ([]Remote, error) {
-	output, err := gitOutput("remote", "-v")
+	output, stderr, err := gitOutputC("remote", "-v")
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("couldn't list remotes: %s", gitReason(stderr, err))
 	}
 
 	seen := make(map[string]bool)
 	var remotes []Remote
-	lines := strings.Split(strings.TrimSpace(string(output)), "\n")
+	lines := strings.Split(strings.TrimSpace(output), "\n")
 
 	for _, line := range lines {
 		name, url, ok := parseFetchRemoteLine(line)
