@@ -329,7 +329,7 @@ func run(args []string, findMergedPRs mergedPRFinder) error {
 	var candidates []squashCandidate
 	for _, branch := range refs.branches {
 		if pattern, ok := matchExclude(excludes, branch.name); ok {
-			printNote(cfg, "skipping '%s' (excluded by '%s')", branch.name, pattern)
+			printVerboseNote(cfg, "skipping '%s' (excluded by '%s')", branch.name, pattern)
 			continue
 		}
 		if failed[branchToRemote[branch.name]] {
@@ -460,7 +460,7 @@ func getExcludePatterns(flags []string) ([]string, error) {
 	if err != nil && !isExitCode(err, 1) {
 		return nil, fmt.Errorf("couldn't read gh-sync.exclude: %w", err)
 	}
-	for _, line := range strings.Split(string(output), "\n") {
+	for line := range strings.SplitSeq(string(output), "\n") {
 		if p := strings.TrimSpace(line); p != "" {
 			patterns = append(patterns, p)
 		}
@@ -625,9 +625,7 @@ func getRemotes() ([]Remote, error) {
 
 	seen := make(map[string]bool)
 	var remotes []Remote
-	lines := strings.Split(strings.TrimSpace(string(output)), "\n")
-
-	for _, line := range lines {
+	for line := range strings.SplitSeq(strings.TrimSpace(string(output)), "\n") {
 		name, url, ok := parseFetchRemoteLine(line)
 		if ok && !seen[name] {
 			seen[name] = true
@@ -721,8 +719,7 @@ func getBranchToRemoteMapping() (map[string]string, error) {
 		return nil, err
 	}
 
-	lines := strings.Split(strings.TrimSpace(string(output)), "\n")
-	for _, line := range lines {
+	for line := range strings.SplitSeq(strings.TrimSpace(string(output)), "\n") {
 		if matches := configRemoteRe.FindStringSubmatch(line); len(matches) > 0 {
 			branchToRemote[matches[1]] = matches[2]
 		}
@@ -899,7 +896,7 @@ func processBranch(cfg runConfig, b localBranch, remoteRefs map[string]bool, rem
 				// is outside remote.<name>.fetch (a single-branch or shallow
 				// clone, or refs/pull/<N>/head from `gh pr checkout`). The
 				// remote branch may well exist, so this is not "gone".
-				printNote(cfg, "'%s' has no remote-tracking ref for its upstream; skipping", branch)
+				printVerboseNote(cfg, "'%s' has no remote-tracking ref for its upstream; skipping", branch)
 				return nil
 			}
 			// %(upstream:track) is "[gone]": the remote-tracking ref existed
@@ -913,7 +910,7 @@ func processBranch(cfg runConfig, b localBranch, remoteRefs map[string]bool, rem
 			// remote. Fast-forward by name match (mirrors hub sync), but emit
 			// a hint so the user knows two unrelated branches with the same
 			// name are being treated as related.
-			printNote(cfg, "'%s' has no upstream config; matching by name against %s/%s", branch, remote.Name, branch)
+			printVerboseNote(cfg, "'%s' has no upstream config; matching by name against %s/%s", branch, remote.Name, branch)
 		}
 	}
 
@@ -1297,7 +1294,7 @@ func lookupMergedPRs(cfg runConfig, remote Remote, base string, candidates []squ
 	for _, c := range candidates {
 		head, err := upstreamBranchName(c.branch)
 		if err != nil {
-			printNote(cfg, "couldn't look up a merged pull request for '%s': %s", c.branch, err.Error())
+			printVerboseNote(cfg, "couldn't look up a merged pull request for '%s': %s", c.branch, err.Error())
 			continue
 		}
 		headOf[c.branch] = head
@@ -1707,7 +1704,7 @@ func resolveGitHubHost(cfg runConfig, rawURL, host string) string {
 		cancel()
 	}
 	if err != nil {
-		printNote(cfg, "couldn't resolve SSH host '%s': %s", host, err.Error())
+		printVerboseNote(cfg, "couldn't resolve SSH host '%s': %s", host, err.Error())
 	}
 	resolved := sshResolvedHost(host, out, err)
 	if cfg.sshHosts != nil {
@@ -1722,7 +1719,7 @@ func resolveGitHubHost(cfg runConfig, rawURL, host string) string {
 func sshResolvedHost(host string, sshOutput []byte, sshErr error) string {
 	resolved := host
 	if sshErr == nil {
-		for line := range strings.Lines(string(sshOutput)) {
+		for line := range strings.SplitSeq(string(sshOutput), "\n") {
 			key, value, ok := strings.Cut(strings.TrimSpace(line), " ")
 			if ok && strings.EqualFold(key, "hostname") && value != "" {
 				resolved = value
@@ -1867,9 +1864,9 @@ func printNotice(format string, args ...any) {
 	fmt.Fprintf(os.Stderr, "note: %s\n", fmt.Sprintf(format, args...))
 }
 
-// printNote prints "note: <message>" to stderr with --verbose only: details
+// printVerboseNote prints "note: <message>" to stderr with --verbose only: details
 // about a single branch that was skipped.
-func printNote(cfg runConfig, format string, args ...any) {
+func printVerboseNote(cfg runConfig, format string, args ...any) {
 	if cfg.verbose {
 		fmt.Fprintf(os.Stderr, "note: %s\n", fmt.Sprintf(format, args...))
 	}
