@@ -54,7 +54,7 @@ upstream が削除されたブランチは、次のいずれかに当てはま�
 
 - 全コミットが main remote のデフォルトブランチに含まれる。
 - 先頭が、マージ済み pull request の head か、その最後の 100 コミットのいずれかと一致する。squash や rebase でのマージと、GitHub の「Update branch」で pull request より遅れたブランチがこれに当たります。
-- 直線的な履歴をファイルの内容が同じ base に rebase し、pull request の head がデフォルトブランチに含まれる。新しい base でファイルの内容が変わった場合、この条件には当てはまりません。stacked PR の場合は、下位の pull request も merge commit でマージされている必要があります。
+- 直線的な履歴をファイルの内容が同じ base に rebase した。pull request の head がデフォルトブランチに含まれ、ローカルにしかないコミットがマージ済みのコミットと順番どおりに一致する必要があります。stacked PR の場合は、下位の pull request も merge commit でマージされている必要があります。
 
 pull request は `gh api graphql` で確認します。対象は github.com、`*.ghe.com`、`GH_HOST`、`gh auth login` でログイン済みのホストだけです。確認できなかった場合、その結果が必要なブランチは残します。
 

@@ -931,7 +931,11 @@ func TestRunDeletesRewrittenBranchWithReusedName(t *testing.T) {
 	f.upstreamGit("merge", "--quiet", "--no-ff", "feature")
 	f.deleteRemoteBranch("feature")
 
-	f.advanceUpstream("feature", "Second PR")
+	f.upstreamGit("checkout", "--quiet", "feature")
+	writeFile(t, f.upstream, "feature.txt")
+	f.upstreamGit("add", "feature.txt")
+	f.upstreamGit("commit", "--quiet", "-m", "Second PR")
+	f.upstreamGit("push", "--quiet", "origin", "feature")
 	f.trackRemoteBranch("feature")
 	tip := f.sha(f.local, "feature")
 	f.upstreamGit("rebase", "main", "feature")
@@ -957,7 +961,13 @@ func TestRunDeletesRewrittenBranchWithReusedName(t *testing.T) {
 func TestRunMatchesRewrittenBranchWithReplaceRef(t *testing.T) {
 	f := newSyncFixture(t)
 	base := f.sha(f.local, "main")
-	f.pushUpstreamBranch("feature", "Local-only commit", "Feature commit")
+	f.upstreamGit("checkout", "--quiet", "-b", "feature")
+	f.commit(f.upstream, "Local-only commit")
+	writeFile(t, f.upstream, "feature.txt")
+	f.upstreamGit("add", "feature.txt")
+	f.upstreamGit("commit", "--quiet", "-m", "Feature commit")
+	f.upstreamGit("push", "--quiet", "origin", "feature")
+	f.upstreamGit("checkout", "--quiet", "main")
 	f.trackRemoteBranch("feature")
 	tip := f.sha(f.local, "feature")
 	// The local replacement drops the first commit from the visible history.
