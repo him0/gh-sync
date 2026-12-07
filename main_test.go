@@ -892,6 +892,98 @@ func TestRunKeepsRewrittenBranchWithoutMergedHead(t *testing.T) {
 	}
 }
 
+func TestRunKeepsRewrittenBranchWhenBaseTreeChanges(t *testing.T) {
+	f := newSyncFixture(t)
+	f.upstreamGit("checkout", "--quiet", "-b", "feature")
+	writeFile(t, f.upstream, "feature.txt")
+	f.upstreamGit("add", "feature.txt")
+	f.upstreamGit("commit", "--quiet", "-m", "Add feature file")
+	f.upstreamGit("push", "--quiet", "origin", "feature")
+	f.trackRemoteBranch("feature")
+	tip := f.sha(f.local, "feature")
+
+	f.upstreamGit("checkout", "--quiet", "main")
+	writeFile(t, f.upstream, "unrelated.txt")
+	f.upstreamGit("add", "unrelated.txt")
+	f.upstreamGit("commit", "--quiet", "-m", "Change base tree")
+	f.upstreamGit("rebase", "main", "feature")
+	head := f.sha(f.upstream, "feature")
+	f.upstreamGit("checkout", "--quiet", "main")
+	f.mergeIntoUpstreamMain("feature")
+	f.deleteRemoteBranch("feature")
+
+	var calls []prLookup
+	f.findMergedPRs = stubMergedPRs(map[string][]mergedPR{
+		"feature": {{Number: 12, HeadRefOid: head}},
+	}, &calls)
+	res := f.sync()
+	if res.err != nil {
+		t.Fatalf("run() error: %v", res.err)
+	}
+	assertContains(t, "stderr", res.stderr, "no merged pull request matches it; not deleted")
+	f.assertBranchAt("feature", tip)
+}
+
+func TestRunDeletesRewrittenBranchWithReusedName(t *testing.T) {
+	f := newSyncFixture(t)
+	f.pushUpstreamBranch("feature", "First PR")
+	firstHead := f.sha(f.upstream, "feature")
+	f.upstreamGit("merge", "--quiet", "--no-ff", "feature")
+	f.deleteRemoteBranch("feature")
+
+	f.advanceUpstream("feature", "Second PR")
+	f.trackRemoteBranch("feature")
+	tip := f.sha(f.local, "feature")
+	f.upstreamGit("rebase", "main", "feature")
+	secondHead := f.sha(f.upstream, "feature")
+	f.upstreamGit("checkout", "--quiet", "main")
+	f.mergeIntoUpstreamMain("feature")
+	f.deleteRemoteBranch("feature")
+
+	var calls []prLookup
+	f.findMergedPRs = stubMergedPRs(map[string][]mergedPR{
+		"feature": {{Number: 13, HeadRefOid: firstHead}, {Number: 14, HeadRefOid: secondHead}},
+	}, &calls)
+	res := f.sync()
+	if res.err != nil {
+		t.Fatalf("run() error: %v", res.err)
+	}
+	assertContains(t, "stdout", res.stdout, fmt.Sprintf("Deleted branch feature (was %s, merged via #14).", tip[:7]))
+	if f.localBranchExists("feature") {
+		t.Error("branch matching the second pull request was kept")
+	}
+}
+
+func TestRunMatchesRewrittenBranchWithReplaceRef(t *testing.T) {
+	f := newSyncFixture(t)
+	base := f.sha(f.local, "main")
+	f.pushUpstreamBranch("feature", "Local-only commit", "Feature commit")
+	f.trackRemoteBranch("feature")
+	tip := f.sha(f.local, "feature")
+	// The local replacement drops the first commit from the visible history.
+	f.localGit("replace", "--graft", tip, base)
+
+	f.commit(f.upstream, "Advance base without changing files")
+	f.upstreamGit("rebase", "--onto", "main", "feature^", "feature")
+	head := f.sha(f.upstream, "feature")
+	f.upstreamGit("checkout", "--quiet", "main")
+	f.mergeIntoUpstreamMain("feature")
+	f.deleteRemoteBranch("feature")
+
+	var calls []prLookup
+	f.findMergedPRs = stubMergedPRs(map[string][]mergedPR{
+		"feature": {{Number: 15, HeadRefOid: head}},
+	}, &calls)
+	res := f.sync()
+	if res.err != nil {
+		t.Fatalf("run() error: %v", res.err)
+	}
+	assertContains(t, "stdout", res.stdout, fmt.Sprintf("Deleted branch feature (was %s, merged via #15).", tip[:7]))
+	if f.localBranchExists("feature") {
+		t.Error("branch with matching replacement history was kept")
+	}
+}
+
 func TestRunRewrittenPRHistoryLimit(t *testing.T) {
 	f := newSyncFixture(t)
 	oldBase := f.sha(f.upstream, "main")

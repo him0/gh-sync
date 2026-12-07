@@ -138,6 +138,6 @@ func localHistoryCommand(args ...string) *exec.Cmd {
 	cmd := exec.Command("git", args...)
 	// Git before 2.45 ignores GIT_NO_LAZY_FETCH. Disallowing all protocols
 	// also prevents those versions from contacting a promisor remote.
-	cmd.Env = append(cmd.Environ(), "GIT_NO_LAZY_FETCH=1", "GIT_ALLOW_PROTOCOL=", "GIT_NO_REPLACE_OBJECTS=1")
+	cmd.Env = append(cmd.Environ(), "GIT_NO_LAZY_FETCH=1", "GIT_ALLOW_PROTOCOL=")
 	return cmd
 }

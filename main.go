@@ -1370,25 +1370,25 @@ func upstreamBranchName(branch string) (string, error) {
 // elsewhere before the merge): every local commit is part of the merged pull
 // request, so deleting is as safe as fast-forwarding first would have been.
 //
+// A branch with no SHA match can still have an equivalent history if the
+// pull request was rebased and force-pushed before it merged.
+//
 // Otherwise, a pull request whose head is an ancestor of tip means commits
 // were added locally after the merge; the first such pull request is
 // reported. A merged match on any pull request wins over that.
-//
-// A branch with no SHA match can still have an equivalent history if the
-// pull request was rebased and force-pushed before it merged.
 func matchMergedPR(prs []mergedPR, c squashCandidate, defaultRef string) prMatch {
 	for _, pr := range prs {
 		if pr.HeadRefOid == c.tip || slices.Contains(pr.Commits, c.tip) {
 			return prMatch{outcome: prMerged, number: pr.Number}
 		}
 	}
+	if number := matchRewrittenPR(prs, c, defaultRef); number != 0 {
+		return prMatch{outcome: prMerged, number: number}
+	}
 	for _, pr := range prs {
 		if added := commitsAddedAfter(pr.HeadRefOid, c.tip); added > 0 {
 			return prMatch{outcome: prCommitsAdded, number: pr.Number, added: added}
 		}
-	}
-	if number := matchRewrittenPR(prs, c, defaultRef); number != 0 {
-		return prMatch{outcome: prMerged, number: number}
 	}
 	return prMatch{outcome: prNoMatch}
 }
