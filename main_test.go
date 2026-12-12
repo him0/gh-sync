@@ -1388,7 +1388,7 @@ func TestLookupMergedPRsSkipsEmptyRequest(t *testing.T) {
 	t.Chdir(setupTestRepo(t))
 	var calls []prLookup
 	cfg := runConfig{findMergedPRs: stubMergedPRs(nil, &calls), report: &syncReport{}}
-	got := lookupMergedPRs(cfg, Remote{Name: "origin"}, "main", []squashCandidate{{branch: "no-upstream"}})
+	got := lookupMergedPRs(cfg, Remote{Name: "origin"}, "main", "refs/remotes/origin/main", []squashCandidate{{branch: "no-upstream"}})
 	if len(calls) != 0 {
 		t.Errorf("findMergedPRs calls = %+v, want none", calls)
 	}
