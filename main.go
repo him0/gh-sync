@@ -149,21 +149,25 @@ func (r *syncReport) upToDate() bool {
 	return !r.changed && !r.warned && len(r.notDeleted) == 0 && len(r.notUpdated) == 0
 }
 
-// mergedPR is a merged pull request, the commit its head pointed to and its
-// commits (at most the last mergedPRCommitLimit of them).
+// mergedPR is a merged pull request: the branch it was merged into, the
+// commit its head pointed to, the commit the merge created and its commits (at
+// most the last mergedPRCommitLimit of them).
 type mergedPR struct {
-	Number     int
-	HeadRefOid string
-	Commits    []string
+	Number      int
+	BaseRefName string
+	HeadRefOid  string
+	MergeCommit string
+	Commits     []string
 }
 
-// mergedPRFinder returns, for each name in heads, the pull requests merged
-// into base in remote's repository from a branch with that name. Branch names
-// are matched without an owner, so pull requests opened from forks are
-// included. The caller checks the local commits before accepting a match
+// mergedPRFinder returns, for each name in heads, the merged pull requests in
+// remote's repository from a branch with that name, whatever branch they were
+// merged into. Branch names are matched without an owner, so pull requests
+// opened from forks are included. The caller checks the local commits, and
+// that the pull request reached the default branch, before accepting a match
 // (see matchMergedPR). An error means the lookup could not be done (gh missing
 // or not authenticated, a non-GitHub remote, an API error, or a timeout).
-type mergedPRFinder func(cfg runConfig, remote Remote, base string, heads []string) (map[string][]mergedPR, error)
+type mergedPRFinder func(cfg runConfig, remote Remote, heads []string) (map[string][]mergedPR, error)
 
 func main() {
 	err := run(os.Args[1:], findMergedPRsWithGh)
@@ -1284,7 +1288,8 @@ type prMatch struct {
 const mergedPRChunkSize = 50
 
 // lookupMergedPRs returns, for each candidate branch, how it relates to the
-// pull requests merged into base from its upstream branch.
+// merged pull requests from its upstream branch. base is the default branch
+// and defaultRef its remote-tracking ref.
 //
 // A failed request is reported here with a warning, once per distinct reason,
 // so the reason precedes the per-branch warnings the caller prints. A branch
@@ -1314,20 +1319,43 @@ func lookupMergedPRs(cfg runConfig, remote Remote, base, defaultRef string, cand
 	// when it has no pull requests, so a missing entry means a failed lookup.
 	found := make(map[string][]mergedPR)
 	reported := make(map[string]bool)
+	reportFailure := func(err error) {
+		if reason := err.Error(); !reported[reason] {
+			reported[reason] = true
+			printWarning(cfg, "couldn't look up merged pull requests: %s", reason)
+		}
+	}
 	for start := 0; start < len(heads); start += mergedPRChunkSize {
 		chunk := heads[start:min(start+mergedPRChunkSize, len(heads))]
-		prs, err := cfg.findMergedPRs(cfg, remote, base, chunk)
+		prs, err := cfg.findMergedPRs(cfg, remote, chunk)
 		if err != nil {
-			if reason := err.Error(); !reported[reason] {
-				reported[reason] = true
-				printWarning(cfg, "couldn't look up merged pull requests: %s", reason)
-			}
+			reportFailure(err)
 			continue
 		}
 		for _, head := range chunk {
 			found[head] = prs[head]
 		}
 	}
+
+	// The pull requests of a parent branch in a stack are looked up only when
+	// a candidate needs them (see prLanding), one branch per request.
+	failed := make(map[string]bool)
+	landing := prLanding{base: base, defaultRef: defaultRef, prsFor: func(head string) ([]mergedPR, bool) {
+		if prs, ok := found[head]; ok {
+			return prs, true
+		}
+		if failed[head] {
+			return nil, false
+		}
+		prs, err := cfg.findMergedPRs(cfg, remote, []string{head})
+		if err != nil {
+			reportFailure(err)
+			failed[head] = true
+			return nil, false
+		}
+		found[head] = prs[head]
+		return prs[head], true
+	}}
 
 	matches := make(map[string]prMatch, len(candidates))
 	for _, c := range candidates {
@@ -1341,7 +1369,7 @@ func lookupMergedPRs(cfg runConfig, remote Remote, base, defaultRef string, cand
 			matches[c.branch] = prMatch{outcome: prLookupFailed}
 			continue
 		}
-		matches[c.branch] = matchMergedPR(prs, c, defaultRef)
+		matches[c.branch] = matchMergedPR(prs, c, landing)
 	}
 	return matches
 }
@@ -1364,8 +1392,9 @@ func upstreamBranchName(branch string) (string, error) {
 // matchMergedPR decides what the merged pull requests prs mean for a branch
 // at tip.
 //
-// The branch counts as merged when tip is the head of a pull request or one
-// of its commits. In the second case the local branch is merely behind the
+// The branch counts as merged when tip is the head of a pull request that
+// reached the default branch (see prLanding), or one of its commits. In the
+// second case the local branch is merely behind the
 // pull request head (GitHub's "Update branch", or a commit pushed from
 // elsewhere before the merge): every local commit is part of the merged pull
 // request, so deleting is as safe as fast-forwarding first would have been.
@@ -1376,14 +1405,23 @@ func upstreamBranchName(branch string) (string, error) {
 // Otherwise, a pull request whose head is an ancestor of tip means commits
 // were added locally after the merge; the first such pull request is
 // reported. A merged match on any pull request wins over that.
-func matchMergedPR(prs []mergedPR, c squashCandidate, defaultRef string) prMatch {
+func matchMergedPR(prs []mergedPR, c squashCandidate, landing prLanding) prMatch {
+	lookupFailed := false
 	for _, pr := range prs {
-		if pr.HeadRefOid == c.tip || slices.Contains(pr.Commits, c.tip) {
+		if pr.HeadRefOid != c.tip && !slices.Contains(pr.Commits, c.tip) {
+			continue
+		}
+		landed, known := landing.landed(pr, 0)
+		if landed {
 			return prMatch{outcome: prMerged, number: pr.Number}
 		}
+		lookupFailed = lookupFailed || !known
 	}
-	if number := matchRewrittenPR(prs, c, defaultRef); number != 0 {
+	if number := matchRewrittenPR(prs, c, landing.defaultRef); number != 0 {
 		return prMatch{outcome: prMerged, number: number}
+	}
+	if lookupFailed {
+		return prMatch{outcome: prLookupFailed}
 	}
 	for _, pr := range prs {
 		if added := commitsAddedAfter(pr.HeadRefOid, c.tip); added > 0 {
@@ -1391,6 +1429,57 @@ func matchMergedPR(prs []mergedPR, c squashCandidate, defaultRef string) prMatch
 		}
 	}
 	return prMatch{outcome: prNoMatch}
+}
+
+// stackDepthLimit caps how many parent pull requests prLanding follows.
+const stackDepthLimit = 10
+
+// prLanding decides whether a merged pull request reached the default branch
+// base, whose remote-tracking ref is defaultRef. prsFor returns the merged
+// pull requests from a branch, and false when they can't be looked up.
+type prLanding struct {
+	base, defaultRef string
+	prsFor           func(head string) ([]mergedPR, bool)
+}
+
+// landed reports whether pr reached the default branch. known is false when
+// that could not be determined because a lookup failed.
+//
+// A pull request merged into the default branch did. One merged into another
+// branch, as the upper pull requests of a stack are, did when the commit its
+// merge created is in the default branch, or is part of a pull request from
+// that other branch that itself landed: a squash merge of the lower pull
+// request carries the upper one's changes without keeping its commits. A
+// pull request merged into a branch that was never merged did not.
+func (l prLanding) landed(pr mergedPR, depth int) (landed, known bool) {
+	if pr.BaseRefName == l.base {
+		return true, true
+	}
+	if !isCommitOID(pr.MergeCommit) {
+		return false, true
+	}
+	if localHistoryCommand("merge-base", "--is-ancestor", pr.MergeCommit, l.defaultRef).Run() == nil {
+		return true, true
+	}
+	if depth >= stackDepthLimit {
+		return false, true
+	}
+	parents, ok := l.prsFor(pr.BaseRefName)
+	if !ok {
+		return false, false
+	}
+	known = true
+	for _, parent := range parents {
+		if parent.HeadRefOid != pr.MergeCommit && !slices.Contains(parent.Commits, pr.MergeCommit) {
+			continue
+		}
+		parentLanded, parentKnown := l.landed(parent, depth+1)
+		if parentLanded {
+			return true, true
+		}
+		known = known && parentKnown
+	}
+	return false, known
 }
 
 // commitsAddedAfter returns how many commits tip has on top of head, or 0
@@ -1447,7 +1536,7 @@ const ghTimeout = 30 * time.Second
 // findMergedPRsWithGh implements mergedPRFinder with one `gh api graphql`
 // request. The query is passed on stdin and every value as a raw string
 // variable (-f), so branch names never become part of the query text.
-func findMergedPRsWithGh(cfg runConfig, remote Remote, base string, heads []string) (map[string][]mergedPR, error) {
+func findMergedPRsWithGh(cfg runConfig, remote Remote, heads []string) (map[string][]mergedPR, error) {
 	repo, err := parseGitHubURL(remote.URL)
 	if err != nil {
 		return nil, err
@@ -1456,7 +1545,7 @@ func findMergedPRsWithGh(cfg runConfig, remote Remote, base string, heads []stri
 	if err := checkGhHost(cfg, repo.host); err != nil {
 		return nil, err
 	}
-	query, vars := buildMergedPRQuery(repo, base, heads)
+	query, vars := buildMergedPRQuery(repo, heads)
 	args := []string{"api", "graphql", "--hostname", repo.host, "-F", "query=@-"}
 	for _, v := range vars {
 		args = append(args, "-f", v.name+"="+v.value)
@@ -1490,17 +1579,17 @@ type queryVar struct {
 const mergedPRCommitLimit = 100
 
 // buildMergedPRQuery builds a GraphQL query with one aliased pullRequests
-// field per head (b0, b1, ...), restricted to pull requests merged into base,
-// most recently updated first, each with its last commits. Branch names only
-// appear as variables.
-func buildMergedPRQuery(repo gitHubRepo, base string, heads []string) (string, []queryVar) {
-	vars := []queryVar{{"owner", repo.owner}, {"name", repo.name}, {"base", base}}
-	params := []string{"$owner: String!", "$name: String!", "$base: String!"}
+// field per head (b0, b1, ...) for its merged pull requests, most recently
+// updated first, each with its last commits. Branch names only appear as
+// variables.
+func buildMergedPRQuery(repo gitHubRepo, heads []string) (string, []queryVar) {
+	vars := []queryVar{{"owner", repo.owner}, {"name", repo.name}}
+	params := []string{"$owner: String!", "$name: String!"}
 	var fields strings.Builder
 	for i, head := range heads {
 		vars = append(vars, queryVar{fmt.Sprintf("h%d", i), head})
 		params = append(params, fmt.Sprintf("$h%d: String!", i))
-		fmt.Fprintf(&fields, "    b%d: pullRequests(headRefName: $h%d, baseRefName: $base, states: MERGED, first: 20, orderBy: {field: UPDATED_AT, direction: DESC}) {\n      nodes { number headRefOid commits(last: %d) { nodes { commit { oid } } } }\n    }\n", i, i, mergedPRCommitLimit)
+		fmt.Fprintf(&fields, "    b%d: pullRequests(headRefName: $h%d, states: MERGED, first: 20, orderBy: {field: UPDATED_AT, direction: DESC}) {\n      nodes { number baseRefName headRefOid mergeCommit { oid } commits(last: %d) { nodes { commit { oid } } } }\n    }\n", i, i, mergedPRCommitLimit)
 	}
 	query := fmt.Sprintf("query(%s) {\n  repository(owner: $owner, name: $name) {\n%s  }\n}\n", strings.Join(params, ", "), fields.String())
 	return query, vars
@@ -1508,9 +1597,13 @@ func buildMergedPRQuery(repo gitHubRepo, base string, heads []string) (string, [
 
 // mergedPRNode is a pull request in the shape buildMergedPRQuery asks for.
 type mergedPRNode struct {
-	Number     int    `json:"number"`
-	HeadRefOid string `json:"headRefOid"`
-	Commits    struct {
+	Number      int    `json:"number"`
+	BaseRefName string `json:"baseRefName"`
+	HeadRefOid  string `json:"headRefOid"`
+	MergeCommit *struct {
+		Oid string `json:"oid"`
+	} `json:"mergeCommit"`
+	Commits struct {
 		Nodes []struct {
 			Commit struct {
 				Oid string `json:"oid"`
@@ -1549,7 +1642,10 @@ func parseMergedPRResponse(output []byte, heads []string) (map[string][]mergedPR
 		}
 		list := make([]mergedPR, 0, len(field.Nodes))
 		for _, node := range field.Nodes {
-			pr := mergedPR{Number: node.Number, HeadRefOid: node.HeadRefOid}
+			pr := mergedPR{Number: node.Number, BaseRefName: node.BaseRefName, HeadRefOid: node.HeadRefOid}
+			if node.MergeCommit != nil {
+				pr.MergeCommit = node.MergeCommit.Oid
+			}
 			for _, c := range node.Commits.Nodes {
 				pr.Commits = append(pr.Commits, c.Commit.Oid)
 			}

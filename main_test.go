@@ -103,7 +103,7 @@ func newSyncFixture(t *testing.T) *syncFixture {
 		upstream: upstream,
 		remote:   filepath.Join(base, "remote.git"),
 		local:    filepath.Join(base, "local"),
-		findMergedPRs: func(runConfig, Remote, string, []string) (map[string][]mergedPR, error) {
+		findMergedPRs: func(runConfig, Remote, []string) (map[string][]mergedPR, error) {
 			return nil, errors.New("pull request lookup is not stubbed in this test")
 		},
 	}
@@ -598,18 +598,22 @@ func TestRunDeletesCheckedOutBranchWithoutLocalDefault(t *testing.T) {
 // prLookup records the arguments a mergedPRFinder was called with.
 type prLookup struct {
 	remote string
-	base   string
 	heads  []string
 }
 
 // stubMergedPRs returns a finder that answers from prs (keyed by remote
 // branch name) and records every call in calls.
 func stubMergedPRs(prs map[string][]mergedPR, calls *[]prLookup) mergedPRFinder {
-	return func(_ runConfig, remote Remote, base string, heads []string) (map[string][]mergedPR, error) {
-		*calls = append(*calls, prLookup{remote: remote.Name, base: base, heads: slices.Clone(heads)})
+	return func(_ runConfig, remote Remote, heads []string) (map[string][]mergedPR, error) {
+		*calls = append(*calls, prLookup{remote: remote.Name, heads: slices.Clone(heads)})
 		found := make(map[string][]mergedPR)
 		for _, h := range heads {
-			found[h] = prs[h]
+			for _, pr := range prs[h] {
+				if pr.BaseRefName == "" {
+					pr.BaseRefName = "main"
+				}
+				found[h] = append(found[h], pr)
+			}
 		}
 		return found, nil
 	}
@@ -655,7 +659,7 @@ func TestRunDeletesSquashMergedBranch(t *testing.T) {
 				t.Fatalf("run() error: %v", res.err)
 			}
 
-			want := prLookup{remote: "origin", base: "main", heads: []string{"feature"}}
+			want := prLookup{remote: "origin", heads: []string{"feature"}}
 			if len(calls) != 1 || !reflect.DeepEqual(calls[0], want) {
 				t.Errorf("findMergedPRs calls = %+v, want one call %+v", calls, want)
 			}
@@ -719,7 +723,7 @@ func TestRunLooksUpSquashMergedBranchesTogether(t *testing.T) {
 		t.Fatalf("run() error: %v", res.err)
 	}
 
-	want := prLookup{remote: "origin", base: "main", heads: []string{"feature-a", "feature-b", "feature-c"}}
+	want := prLookup{remote: "origin", heads: []string{"feature-a", "feature-b", "feature-c"}}
 	if len(calls) != 1 || !reflect.DeepEqual(calls[0], want) {
 		t.Errorf("findMergedPRs calls = %+v, want one call %+v", calls, want)
 	}
@@ -1151,7 +1155,7 @@ func TestRunKeepsBranchWhenPRLookupFails(t *testing.T) {
 	f.upstreamGit(append([]string{"push", "--quiet", "origin"}, deleteSpecs...)...)
 
 	calls := 0
-	f.findMergedPRs = func(runConfig, Remote, string, []string) (map[string][]mergedPR, error) {
+	f.findMergedPRs = func(runConfig, Remote, []string) (map[string][]mergedPR, error) {
 		calls++
 		return nil, errors.New("gh: not logged in")
 	}
@@ -1181,21 +1185,21 @@ func TestRunKeepsBranchWhenPRLookupFails(t *testing.T) {
 func TestBuildMergedPRQuery(t *testing.T) {
 	// Characters that would break or alter the query if interpolated.
 	heads := []string{"feature", `evil") { x } #`}
-	query, vars := buildMergedPRQuery(gitHubRepo{host: "github.com", owner: "him0", name: "gh-sync"}, "main", heads)
+	query, vars := buildMergedPRQuery(gitHubRepo{host: "github.com", owner: "him0", name: "gh-sync"}, heads)
 
 	wantVars := []queryVar{
-		{"owner", "him0"}, {"name", "gh-sync"}, {"base", "main"},
+		{"owner", "him0"}, {"name", "gh-sync"},
 		{"h0", "feature"}, {"h1", `evil") { x } #`},
 	}
 	if !reflect.DeepEqual(vars, wantVars) {
 		t.Errorf("vars = %+v, want %+v", vars, wantVars)
 	}
 	for _, want := range []string{
-		"query($owner: String!, $name: String!, $base: String!, $h0: String!, $h1: String!) {",
+		"query($owner: String!, $name: String!, $h0: String!, $h1: String!) {",
 		"repository(owner: $owner, name: $name) {",
-		"b0: pullRequests(headRefName: $h0, baseRefName: $base, states: MERGED, first: 20, orderBy: {field: UPDATED_AT, direction: DESC}) {",
-		"b1: pullRequests(headRefName: $h1, baseRefName: $base, states: MERGED, first: 20, orderBy: {field: UPDATED_AT, direction: DESC}) {",
-		"nodes { number headRefOid commits(last: 100) { nodes { commit { oid } } } }",
+		"b0: pullRequests(headRefName: $h0, states: MERGED, first: 20, orderBy: {field: UPDATED_AT, direction: DESC}) {",
+		"b1: pullRequests(headRefName: $h1, states: MERGED, first: 20, orderBy: {field: UPDATED_AT, direction: DESC}) {",
+		"nodes { number baseRefName headRefOid mergeCommit { oid } commits(last: 100) { nodes { commit { oid } } } }",
 	} {
 		assertContains(t, "query", query, want)
 	}
@@ -1208,14 +1212,14 @@ func TestParseMergedPRResponse(t *testing.T) {
 	heads := []string{"feature", "fix"}
 	got, err := parseMergedPRResponse([]byte(`{"data":{"repository":{
 		"b0":{"nodes":[
-			{"number":12,"headRefOid":"aaaa","commits":{"nodes":[{"commit":{"oid":"cccc"}},{"commit":{"oid":"aaaa"}}]}},
-			{"number":3,"headRefOid":"bbbb","commits":{"nodes":[]}}]},
+			{"number":12,"baseRefName":"main","headRefOid":"aaaa","mergeCommit":{"oid":"dddd"},"commits":{"nodes":[{"commit":{"oid":"cccc"}},{"commit":{"oid":"aaaa"}}]}},
+			{"number":3,"baseRefName":"feature-a","headRefOid":"bbbb","mergeCommit":null,"commits":{"nodes":[]}}]},
 		"b1":{"nodes":[]}}}}`), heads)
 	if err != nil {
 		t.Fatalf("parseMergedPRResponse() error: %v", err)
 	}
 	want := map[string][]mergedPR{
-		"feature": {{Number: 12, HeadRefOid: "aaaa", Commits: []string{"cccc", "aaaa"}}, {Number: 3, HeadRefOid: "bbbb"}},
+		"feature": {{Number: 12, BaseRefName: "main", HeadRefOid: "aaaa", MergeCommit: "dddd", Commits: []string{"cccc", "aaaa"}}, {Number: 3, BaseRefName: "feature-a", HeadRefOid: "bbbb"}},
 		"fix":     {},
 	}
 	if !reflect.DeepEqual(got, want) {
@@ -2823,8 +2827,81 @@ func TestFindMergedPRsWithGhRejectsOtherHosts(t *testing.T) {
 	t.Setenv("GH_ENTERPRISE_TOKEN", "token")
 	t.Setenv("GH_HOST", "")
 	cfg := runConfig{sshHosts: make(map[string]string), ghHosts: make(map[string]bool)}
-	_, err := findMergedPRsWithGh(cfg, Remote{Name: "origin", URL: "https://gitlab.com/owner/repo.git"}, "main", []string{"feature"})
+	_, err := findMergedPRsWithGh(cfg, Remote{Name: "origin", URL: "https://gitlab.com/owner/repo.git"}, []string{"feature"})
 	if err == nil || !strings.Contains(err.Error(), "not a GitHub host") {
 		t.Errorf("findMergedPRsWithGh error = %v, want a host rejection", err)
+	}
+}
+
+// TestRunStackedPRMergedIntoParent checks a branch whose pull request was
+// merged into another branch, as the upper pull requests of a stack are: it
+// is deleted only when that pull request reached the default branch.
+func TestRunStackedPRMergedIntoParent(t *testing.T) {
+	// The commit merging the upper pull request into feature-a. A squash
+	// merge of feature-a doesn't bring it into main, so it is unknown locally.
+	squashed := strings.Repeat("a", 40)
+	tests := []struct {
+		name string
+		// mergeCommit is the upper pull request's merge commit; "main" stands
+		// for the tip of the default branch.
+		mergeCommit string
+		parents     []mergedPR // merged pull requests from feature-a
+		parentErr   error
+		wantCalls   int
+		wantKept    string // the reason in the warning, or "" when deleted
+	}{
+		{"parent landed with the merge commit as its head", squashed, []mergedPR{{Number: 1, HeadRefOid: squashed}}, nil, 2, ""},
+		{"parent landed with the merge commit among its commits", squashed, []mergedPR{{Number: 1, HeadRefOid: strings.Repeat("b", 40), Commits: []string{squashed}}}, nil, 2, ""},
+		{"merge commit is in the default branch", "main", nil, nil, 1, ""},
+		{"parent was never merged", squashed, nil, nil, 2, "no merged pull request matches it"},
+		{"parent does not contain the merge commit", squashed, []mergedPR{{Number: 1, HeadRefOid: strings.Repeat("b", 40)}}, nil, 2, "no merged pull request matches it"},
+		{"parent was merged into a branch that never landed", squashed, []mergedPR{{Number: 1, BaseRefName: "release", HeadRefOid: squashed, MergeCommit: strings.Repeat("c", 40)}}, nil, 3, "no merged pull request matches it"},
+		{"parent can't be looked up", squashed, nil, errors.New("gh: rate limited"), 2, "pull requests couldn't be looked up"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			f := newSyncFixture(t)
+			f.pushUpstreamBranch("feature-b", "b-1")
+			f.trackRemoteBranch("feature-b")
+			tip := f.sha(f.local, "feature-b")
+			f.squashMergeAndDelete("feature-b")
+			mergeCommit := tt.mergeCommit
+			if mergeCommit == "main" {
+				mergeCommit = f.sha(f.upstream, "main")
+			}
+
+			var calls []prLookup
+			stub := stubMergedPRs(map[string][]mergedPR{
+				"feature-b": {{Number: 2, BaseRefName: "feature-a", HeadRefOid: tip, MergeCommit: mergeCommit}},
+				"feature-a": tt.parents,
+			}, &calls)
+			f.findMergedPRs = func(cfg runConfig, remote Remote, heads []string) (map[string][]mergedPR, error) {
+				if tt.parentErr != nil && slices.Contains(heads, "feature-a") {
+					calls = append(calls, prLookup{remote: remote.Name, heads: slices.Clone(heads)})
+					return nil, tt.parentErr
+				}
+				return stub(cfg, remote, heads)
+			}
+			res := f.sync()
+			if res.err != nil {
+				t.Fatalf("run() error: %v", res.err)
+			}
+
+			if len(calls) != tt.wantCalls {
+				t.Errorf("findMergedPRs calls = %+v, want %d", calls, tt.wantCalls)
+			}
+			if tt.wantKept == "" {
+				assertContains(t, "stdout", res.stdout, fmt.Sprintf("Deleted branch feature-b (was %s, merged via #2).", tip[:7]))
+				if f.localBranchExists("feature-b") {
+					t.Error("local branch feature-b still exists")
+				}
+				return
+			}
+			assertContains(t, "stderr", res.stderr, "warning: 'feature-b' was deleted on origin, but 1 commit is not in 'main' and "+tt.wantKept+"; not deleted")
+			if tt.parentErr != nil {
+				assertContains(t, "stderr", res.stderr, "warning: couldn't look up merged pull requests: gh: rate limited")
+			}
+			f.assertBranchAt("feature-b", tip)
+		})
 	}
 }

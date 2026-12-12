@@ -53,7 +53,7 @@ Run `gh sync` anywhere inside a git repository.
 A branch whose upstream was deleted counts as merged when any of these conditions is true:
 
 - All its commits are in the main remote's default branch.
-- Its tip is the head, or one of the last 100 commits, of a merged pull request. This covers squash and rebase merges, and a branch left behind its pull request by GitHub's "Update branch".
+- Its tip is the head, or one of the last 100 commits, of a merged pull request. This covers squash and rebase merges, a branch left behind its pull request by GitHub's "Update branch", and a stacked pull request merged into the one below it once that one is merged too.
 - Its linear history was rebased onto a base with the same file contents. The PR head must be in the default branch, and the local-only commits must match merged commits in order. For a stacked PR, the lower PR must also land via a merge commit.
 
 Pull requests are looked up with `gh api graphql`, only for github.com, `*.ghe.com`, `GH_HOST` and hosts logged in to with `gh auth login`. If the lookup fails, the branches that depend on it are kept.
