@@ -154,7 +154,10 @@ func addPatchIDs(commits ...*restackCommit) bool {
 	if len(commits) == 0 {
 		return true
 	}
-	args := historyLogArgs("--no-walk=unsorted", "--no-ext-diff", "--no-textconv", "--patch", "--format=commit %H")
+	// Settings that hide part of a change would let two different commits
+	// both look empty, and so equal: diff.relative (--no-relative needs git
+	// 2.28), diff.ignoreSubmodules and diff.submodule.
+	args := append([]string{"-c", "diff.relative=false"}, historyLogArgs("--no-walk=unsorted", "--no-ext-diff", "--no-textconv", "--ignore-submodules=none", "--submodule=short", "--patch", "--format=commit %H")...)
 	for _, c := range commits {
 		args = append(args, c.oid)
 	}

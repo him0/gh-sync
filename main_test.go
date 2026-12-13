@@ -997,6 +997,66 @@ func TestRunMatchesRewrittenBranchByPatch(t *testing.T) {
 	}
 }
 
+// TestRunKeepsRewrittenBranchUnderDiffConfig checks that diff settings that
+// hide a change, here diff.relative from a subdirectory and a gitlink update
+// with diff.ignoreSubmodules, don't make two different commits look empty and
+// so equal.
+func TestRunKeepsRewrittenBranchUnderDiffConfig(t *testing.T) {
+	for _, gitlink := range []bool{false, true} {
+		t.Run(fmt.Sprintf("gitlink=%v", gitlink), func(t *testing.T) {
+			f := newSyncFixture(t)
+			change := func(dir, value string) {
+				if gitlink {
+					f.gitIn(dir, "update-index", "--add", "--cacheinfo", "160000,"+value+",module")
+				} else {
+					if err := os.WriteFile(filepath.Join(dir, "feature.txt"), []byte(value+"\n"), 0o644); err != nil {
+						t.Fatal(err)
+					}
+					f.gitIn(dir, "add", "feature.txt")
+				}
+				f.gitIn(dir, "commit", "--quiet", "-m", "Change feature")
+			}
+			f.upstreamGit("checkout", "--quiet", "-b", "feature")
+			change(f.upstream, strings.Repeat("1", 40))
+			f.upstreamGit("push", "--quiet", "origin", "feature")
+			f.trackRemoteBranch("feature")
+			tip := f.sha(f.local, "feature")
+
+			// The merged commit has the same message but another change.
+			f.upstreamGit("checkout", "--quiet", "main")
+			f.commit(f.upstream, "Advance base without changing files")
+			f.upstreamGit("checkout", "--quiet", "-B", "feature", "main")
+			change(f.upstream, strings.Repeat("2", 40))
+			head := f.sha(f.upstream, "feature")
+			f.upstreamGit("checkout", "--quiet", "main")
+			f.mergeIntoUpstreamMain("feature")
+			f.upstreamGit("push", "--quiet", "--force", "origin", "feature")
+			f.deleteRemoteBranch("feature")
+
+			if gitlink {
+				f.localGit("config", "diff.ignoreSubmodules", "all")
+			} else {
+				f.localGit("config", "diff.relative", "true")
+				sub := filepath.Join(f.local, "sub")
+				if err := os.Mkdir(sub, 0o755); err != nil {
+					t.Fatal(err)
+				}
+				t.Chdir(sub)
+			}
+			var calls []prLookup
+			f.findMergedPRs = stubMergedPRs(map[string][]mergedPR{
+				"feature": {{Number: 12, HeadRefOid: head}},
+			}, &calls)
+			res := f.sync()
+			if res.err != nil {
+				t.Fatalf("run() error: %v", res.err)
+			}
+			assertContains(t, "stderr", res.stderr, "no merged pull request matches it; not deleted")
+			f.assertBranchAt("feature", tip)
+		})
+	}
+}
+
 // TestRunKeepsRewrittenBranchWithDifferentPatch checks that a rewritten
 // commit with the same message but a different change does not match.
 func TestRunKeepsRewrittenBranchWithDifferentPatch(t *testing.T) {
