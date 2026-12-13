@@ -1,0 +1,291 @@
+package main
+
+import (
+	"fmt"
+	"strings"
+)
+
+// runConfig bundles per-invocation settings so run() and its helpers stay
+// independent of package-level mutable state — making run() safely re-entrant
+// from tests.
+//
+// Colorization is resolved per output stream: stdoutColors is used for
+// messages written to stdout (e.g. "Updated branch ...") and stderrColors for
+// messages written to stderr (errors, verbose logs). This keeps ANSI escapes
+// out of a stream that is piped even when the other one is a terminal.
+//
+// dryRun reports the updates and deletions processBranch would make without
+// making them. fetch still runs so the report reflects the remote's state.
+//
+// findMergedPRs looks up merged pull requests for gone branches whose commits
+// are not in the default branch. Tests stub it.
+//
+// sshHosts caches the host names resolved with `ssh -G`, so ssh runs at most
+// once per host per sync. ghHosts does the same for checkGhHost.
+//
+// removeWorktrees makes deleteBranch remove the worktree of a branch it is
+// about to delete, when git agrees to without --force, instead of keeping the
+// branch. It is opt-in (--remove-worktrees or gh-sync.removeWorktrees).
+//
+// report records what was printed, so run() can tell whether the sync left
+// everything as it was, and collects the branches skipped because of another
+// worktree, which are reported together at the end.
+type runConfig struct {
+	stdoutColors    colorConfig
+	stderrColors    colorConfig
+	verbose         bool
+	dryRun          bool
+	removeWorktrees bool
+	findMergedPRs   mergedPRFinder
+	sshHosts        map[string]string
+	ghHosts         map[string]bool
+	report          *syncReport
+}
+
+// syncReport is shared by every copy of a runConfig, so processBranch and
+// deleteBranch can add to it without another parameter.
+type syncReport struct {
+	changed bool // a branch update, deletion or switch was printed
+	warned  bool // a warning was printed
+	// notDeleted and notUpdated are the branches that would have been deleted
+	// or fast-forwarded but are checked out in another worktree, in the order
+	// they were found. printWorktreeSkips reports them.
+	notDeleted []worktreeSkip
+	notUpdated []worktreeSkip
+	// worktrees is read by worktreeInfo on first use, so `git worktree list`
+	// runs at most once per sync, and only when a worktree is in the way.
+	worktrees *worktreeInfo
+}
+
+// upToDate reports whether the sync changed nothing and has nothing to
+// report. A branch that could not be fast-forwarded because of its worktree
+// is only a note, not a warning, but the repository is not up to date.
+func (r *syncReport) upToDate() bool {
+	return !r.changed && !r.warned && len(r.notDeleted) == 0 && len(r.notUpdated) == 0
+}
+
+// processBranch synchronizes a single local branch: against its upstream when
+// it tracks the main remote or another fetched remote, otherwise against the
+// same-named branch on the main remote.
+// It returns a non-nil error when an operation it attempted failed (and was
+// announced to the user); branches that are simply skipped (no upstream
+// configured, already up to date, or diverged with unpushed commits) return
+// nil. The error is used purely to drive the process exit code — diagnostic
+// messages are printed inline.
+//
+// A gone branch whose commits are not in the default branch is appended to
+// candidates instead; run() decides on those after a pull request lookup.
+func processBranch(cfg runConfig, b localBranch, remoteRefs map[string]bool, remote Remote, fetched map[string]bool, branchToRemote map[string]string, currentBranch *string, defaultBranch, fullDefaultBranch string, candidates *[]squashCandidate) error {
+	branch := b.name
+	fullBranch := fmt.Sprintf("refs/heads/%s", branch)
+	sameName := fmt.Sprintf("refs/remotes/%s/%s", remote.Name, branch)
+	remoteBranch := ""
+	gone := false
+	// ahead and behind are known from for-each-ref when comparing against the
+	// upstream; a branch matched by name is compared with rev-list below.
+	counted := false
+	var ahead, behind int
+
+	if tracked := branchToRemote[branch]; fetched[tracked] {
+		// The branch tracks the main remote or another remote fetched above
+		// (e.g. a fork's origin): compare it with its own upstream.
+		trackedSameName := fmt.Sprintf("refs/remotes/%s/%s", tracked, branch)
+		if b.upstream != "" && !b.gone {
+			remoteBranch = b.upstream
+			ahead, behind, counted = b.ahead, b.behind, true
+		} else {
+			// While a same-named remote branch still exists, a missing
+			// upstream points at broken config rather than a deleted branch:
+			// skip it, so a config typo can't lead to deleting it below.
+			if remoteRefs[trackedSameName] {
+				printWarning(cfg, "'%s' upstream config is broken; skipping", branch)
+				return nil
+			}
+			if b.upstream == "" {
+				// git resolves no remote-tracking ref for the upstream:
+				// branch.<name>.merge is missing or invalid, or the upstream
+				// is outside remote.<name>.fetch (a single-branch or shallow
+				// clone, or refs/pull/<N>/head from `gh pr checkout`). The
+				// remote branch may well exist, so this is not "gone".
+				printVerboseNote(cfg, "'%s' has no remote-tracking ref for its upstream; skipping", branch)
+				return nil
+			}
+			// %(upstream:track) is "[gone]": the remote-tracking ref existed
+			// and was pruned, so the branch was deleted on the remote.
+			gone = true
+		}
+	} else if remoteRefs[sameName] {
+		remoteBranch = sameName
+		if branchToRemote[branch] == "" {
+			// No upstream config, but a same-named ref exists on the main
+			// remote. Fast-forward by name match (mirrors hub sync), but emit
+			// a hint so the user knows two unrelated branches with the same
+			// name are being treated as related.
+			printVerboseNote(cfg, "'%s' has no upstream config; matching by name against %s/%s", branch, remote.Name, branch)
+		}
+	}
+
+	if remoteBranch != "" {
+		if !counted {
+			var err error
+			ahead, behind, err = getCommitDifference(fullBranch, remoteBranch)
+			if err != nil {
+				printWarning(cfg, "couldn't compare '%s' against '%s': %s", branch, remoteBranch, err.Error())
+				return err
+			}
+		}
+		switch {
+		case ahead == 0 && behind == 0:
+			return nil
+		case ahead == 0 && behind > 0:
+			oldCommit := b.tip
+			if inOtherWorktree(branch, b.worktreePath, *currentBranch) {
+				// git refuses to move it; report it instead of failing.
+				cfg.report.notUpdated = append(cfg.report.notUpdated, worktreeSkip{branch: branch, path: b.worktreePath})
+				return nil
+			}
+			if cfg.dryRun {
+				printChange(cfg, "%sWould update branch %s%s%s (was %s).\n", cfg.stdoutColors.green, cfg.stdoutColors.lightGreen, branch, cfg.stdoutColors.reset, shortSHA(oldCommit))
+				return nil
+			}
+			var updateErr error
+			if branch == *currentBranch {
+				updateErr = runGitSilent(cfg, "merge", "--ff-only", "--quiet", remoteBranch)
+			} else {
+				// `branch -f` (unlike update-ref) refuses to move a ref that
+				// is checked out in another worktree, preventing silent
+				// desync of sibling worktrees.
+				updateErr = runGitSilent(cfg, "branch", "-f", branch, remoteBranch)
+			}
+			if updateErr != nil {
+				printWarning(cfg, "couldn't fast-forward '%s': %s", branch, updateErr.Error())
+				return updateErr
+			}
+			printChange(cfg, "%sUpdated branch %s%s%s (was %s).\n", cfg.stdoutColors.green, cfg.stdoutColors.lightGreen, branch, cfg.stdoutColors.reset, shortSHA(oldCommit))
+		default:
+			against := strings.TrimPrefix(remoteBranch, "refs/remotes/")
+			if behind == 0 {
+				printWarning(cfg, "'%s' has %s not in '%s'; not updated", branch, pluralize(ahead, "commit", "commits"), against)
+			} else {
+				printWarning(cfg, "'%s' has diverged from '%s' (%d ahead, %d behind); not updated", branch, against, ahead, behind)
+			}
+		}
+		return nil
+	}
+
+	if !gone {
+		return nil
+	}
+
+	ahead, _, err := getCommitDifference(fullBranch, fullDefaultBranch)
+	if err != nil {
+		printWarning(cfg, "couldn't compare '%s' against '%s': %s", branch, fullDefaultBranch, err.Error())
+		return err
+	}
+	if ahead != 0 {
+		// A merged pull request can account for commits rewritten by a
+		// squash, rebase, or force-push.
+		*candidates = append(*candidates, squashCandidate{branch: branch, tip: b.tip, worktreePath: b.worktreePath, ahead: ahead})
+		return nil
+	}
+	return deleteBranch(cfg, branch, b.tip, b.worktreePath, "", currentBranch, remote.Name, defaultBranch)
+}
+
+// deleteBranch deletes branch, checking out defaultBranch first when branch
+// is checked out. reason is appended to the "(was <sha>" part of the message.
+// With --dry-run it only reports what it would do.
+//
+// A branch checked out in another worktree (worktreePath) can't be deleted
+// while that worktree exists. By default it is kept and recorded in the
+// report for the warning that printWorktreeSkips prints. With
+// cfg.removeWorktrees the worktree is removed first; when it can't be, the
+// branch is kept with a warning of its own, which is a skip and not a
+// failure. The main worktree can't be removed at all (gh-sync may be running
+// in a linked one), so a branch checked out there is recorded as by default.
+func deleteBranch(cfg runConfig, branch, oldCommit, worktreePath, reason string, currentBranch *string, remoteName, defaultBranch string) error {
+	// The decision to delete was made for oldCommit. Something else (another
+	// terminal, an editor) may have moved the branch since it was read, which
+	// can be seconds ago after a fetch and a pull request lookup.
+	if branchMoved(cfg, branch, oldCommit) {
+		return nil
+	}
+	if inOtherWorktree(branch, worktreePath, *currentBranch) {
+		if !cfg.removeWorktrees || worktreePath == cfg.report.worktreeInfo().main {
+			cfg.report.notDeleted = append(cfg.report.notDeleted, worktreeSkip{branch: branch, path: worktreePath})
+			return nil
+		}
+		if !removeWorktree(cfg, branch, worktreePath) {
+			return nil
+		}
+	}
+	if branch == *currentBranch {
+		if cfg.dryRun {
+			printChange(cfg, "Would switch to branch %s.\n", defaultBranch)
+		} else {
+			if err := runGitSilent(cfg, checkoutDefaultBranchArgs(remoteName, defaultBranch)...); err != nil {
+				printWarning(cfg, "couldn't checkout '%s': %s", defaultBranch, err.Error())
+				return err
+			}
+			printChange(cfg, "Switched to branch %s.\n", defaultBranch)
+		}
+		// In dry-run mode only the in-memory value changes, so later branches
+		// are evaluated as they would be in a real run; HEAD is not touched.
+		*currentBranch = defaultBranch
+	}
+	if cfg.dryRun {
+		printChange(cfg, "%sWould delete branch %s%s%s (was %s%s).\n", cfg.stdoutColors.red, cfg.stdoutColors.lightRed, branch, cfg.stdoutColors.reset, shortSHA(oldCommit), reason)
+		return nil
+	}
+	// Checked again right before the deletion, since removing a worktree
+	// or switching branches above takes time too. `git branch -D` has no
+	// expected-old-value argument, and `git update-ref -d` with one would
+	// not refuse a branch checked out in a worktree, so this narrows the
+	// window instead of closing it.
+	if branchMoved(cfg, branch, oldCommit) {
+		return nil
+	}
+	if err := runGitSilent(cfg, "branch", "-D", branch); err != nil {
+		printWarning(cfg, "couldn't delete '%s': %s", branch, err.Error())
+		return err
+	}
+	printChange(cfg, "%sDeleted branch %s%s%s (was %s%s).\n", cfg.stdoutColors.red, cfg.stdoutColors.lightRed, branch, cfg.stdoutColors.reset, shortSHA(oldCommit), reason)
+	return nil
+}
+
+// branchMoved reports whether branch no longer points at oldCommit, the tip
+// the decision to delete it was made for, and warns that it is kept if so.
+func branchMoved(cfg runConfig, branch, oldCommit string) bool {
+	out, err := gitOutput("rev-parse", "--verify", "--quiet", "refs/heads/"+branch)
+	tip := strings.TrimSpace(string(out))
+	switch {
+	case err != nil:
+		printWarning(cfg, "'%s' could not be read again before deleting it; not deleted", branch)
+	case tip != oldCommit:
+		printWarning(cfg, "'%s' moved to %s after it was checked; not deleted", branch, shortSHA(tip))
+	default:
+		return false
+	}
+	return true
+}
+
+// checkoutDefaultBranchArgs returns the git arguments that switch to
+// defaultBranch. Without a local branch of that name, a plain checkout makes
+// git guess the remote-tracking branch to create it from, which fails when
+// several remotes have one (a fork with origin and upstream). The local branch
+// is then created explicitly from the main remote instead.
+func checkoutDefaultBranchArgs(remoteName, defaultBranch string) []string {
+	if refExists("refs/heads/" + defaultBranch) {
+		return []string{"checkout", "--quiet", defaultBranch}
+	}
+	return []string{"checkout", "--quiet", "-b", defaultBranch, "--track", "refs/remotes/" + remoteName + "/" + defaultBranch}
+}
+
+// squashCandidate is a gone branch whose commits are not in the default
+// branch. It is deleted only if a merged pull request accounts for its
+// commits (see matchMergedPR).
+type squashCandidate struct {
+	branch       string
+	tip          string
+	worktreePath string
+	ahead        int // commits that are not in the default branch
+}
