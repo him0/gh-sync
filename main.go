@@ -205,20 +205,8 @@ func run(args []string, findMergedPRs mergedPRFinder) error {
 		}
 	}
 
-	// Gone branches whose commits are not in the default branch are looked
-	// up together, so the number of gh requests doesn't grow with them.
-	if len(s.candidates) > 0 {
-		matches := lookupMergedPRs(cfg, remote, defaultBranch, s.fullDefaultBranch, s.candidates)
-		for _, c := range s.candidates {
-			m := matches[c.branch.name]
-			if m.outcome != prMerged {
-				printWarning(cfg, "'%s' was deleted on %s, but %s; not deleted", c.branch.name, branchToRemote[c.branch.name], keptReason(c, m, defaultBranch))
-				continue
-			}
-			if derr := s.deleteBranch(c.branch, fmt.Sprintf(", merged via #%d", m.number)); derr != nil {
-				hadFailure = true
-			}
-		}
+	if !s.deleteMergedCandidates() {
+		hadFailure = true
 	}
 
 	s.printWorktreeSkips()

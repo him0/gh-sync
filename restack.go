@@ -40,8 +40,28 @@ func matchRewrittenPR(prs []mergedPR, c squashCandidate, defaultRef string) int 
 					return 0
 				}
 			}
+			ptrs := make([]*restackCommit, c.ahead)
+			for i := range ptrs {
+				ptrs[i] = &local[i]
+			}
+			if !addPatchIDs(ptrs...) {
+				return 0
+			}
 		}
-		if matchesRestackHistory(local, readRestackHistory(restackHistoryLimit, pr.HeadRefOid), pr) {
+		merged := readRestackHistory(restackHistoryLimit, pr.HeadRefOid)
+		// Only a commit with the author and message of a local one can
+		// match, so only those need a diff for their patch ID.
+		wanted := make(map[string]bool, c.ahead)
+		for _, commit := range local[:c.ahead] {
+			wanted[commit.authorAndMessage] = true
+		}
+		var candidates []*restackCommit
+		for i := range merged {
+			if len(merged[i].parents) == 1 && wanted[merged[i].authorAndMessage] {
+				candidates = append(candidates, &merged[i])
+			}
+		}
+		if addPatchIDs(candidates...) && matchesRestackHistory(local, merged, pr) {
 			return pr.Number
 		}
 	}
@@ -57,8 +77,8 @@ func matchesRestackHistory(local, merged []restackCommit, pr mergedPR) bool {
 	// with the same message. Where it sits does not matter, so the base it
 	// was rebased onto may have gained other changes.
 	matchParent := func(oid string, i int) string {
-		commit, ok := byOID[oid]
-		if ok && len(commit.parents) == 1 && commit.patchID == local[i].patchID && commit.authorAndMessage == local[i].authorAndMessage {
+		commit := byOID[oid]
+		if len(commit.parents) == 1 && commit.patchID == local[i].patchID && commit.authorAndMessage == local[i].authorAndMessage {
 			return commit.parents[0]
 		}
 		return ""
@@ -102,64 +122,70 @@ func matchesRestackHistory(local, merged []restackCommit, pr mergedPR) bool {
 }
 
 func readRestackHistory(limit int, revs ...string) []restackCommit {
-	const format = "%m%H%x00%T%x00%P%x00%an <%ae> %ai%n%B"
-	args := []string{"log", "--no-decorate", "--no-notes", "--no-show-signature", "--no-color", "--no-patch", "--encoding=none", "-z", "--format=" + format, "--max-count=" + strconv.Itoa(limit)}
-	args = append(args, revs...)
-	out, err := localHistoryCommand(append(args, "--")...).Output()
+	const format = "%m%H%x00%P%x00%an <%ae> %ai%n%B"
+	args := historyLogArgs("--no-patch", "--encoding=none", "-z", "--format="+format, "--max-count="+strconv.Itoa(limit))
+	out, err := localHistoryCommand(append(append(args, revs...), "--")...).Output()
 	if err != nil {
 		return nil
 	}
 	fields := strings.Split(string(out), "\x00")
-	if len(fields)%4 != 1 || fields[len(fields)-1] != "" {
+	if len(fields)%3 != 1 || fields[len(fields)-1] != "" {
 		return nil
 	}
-	commits := make([]restackCommit, 0, len(fields)/4)
-	for i := 0; i+4 < len(fields); i += 4 {
+	commits := make([]restackCommit, 0, len(fields)/3)
+	for i := 0; i+3 < len(fields); i += 3 {
 		markedOID := fields[i]
-		if len(markedOID) < 2 || !isCommitOID(markedOID[1:]) || !isCommitOID(fields[i+1]) {
+		if len(markedOID) < 2 || !isCommitOID(markedOID[1:]) {
 			return nil
 		}
 		commits = append(commits, restackCommit{
 			oid:              markedOID[1:],
-			parents:          strings.Fields(fields[i+2]),
-			authorAndMessage: fields[i+3],
+			parents:          strings.Fields(fields[i+1]),
+			authorAndMessage: fields[i+2],
 			boundary:         markedOID[0] == '-',
 		})
-	}
-	patchIDs, ok := readPatchIDs(limit, revs...)
-	if !ok {
-		return nil
-	}
-	for i := range commits {
-		commits[i].patchID = patchIDs[commits[i].oid]
 	}
 	return commits
 }
 
-// readPatchIDs returns the stable patch IDs of the commits `git log` lists
-// for revs, by commit. A commit that changes nothing, or a merge, has none.
-func readPatchIDs(limit int, revs ...string) (map[string]string, bool) {
-	args := []string{"log", "--no-decorate", "--no-notes", "--no-show-signature", "--no-color", "--no-ext-diff", "--no-textconv", "--patch", "--format=commit %H", "--max-count=" + strconv.Itoa(limit)}
-	args = append(args, revs...)
+// addPatchIDs sets the stable patch ID of each commit, leaving "" for one
+// that changes nothing, and reports whether they could be read.
+func addPatchIDs(commits ...*restackCommit) bool {
+	if len(commits) == 0 {
+		return true
+	}
+	args := historyLogArgs("--no-walk=unsorted", "--no-ext-diff", "--no-textconv", "--patch", "--format=commit %H")
+	for _, c := range commits {
+		args = append(args, c.oid)
+	}
 	patches, err := localHistoryCommand(append(args, "--")...).Output()
 	if err != nil {
-		return nil, false
+		return false
 	}
 	cmd := localHistoryCommand("patch-id", "--stable")
 	cmd.Stdin = bytes.NewReader(patches)
 	out, err := cmd.Output()
 	if err != nil {
-		return nil, false
+		return false
 	}
 	ids := make(map[string]string)
 	for line := range strings.Lines(string(out)) {
 		patchID, oid, found := strings.Cut(strings.TrimSpace(line), " ")
 		if !found || !isCommitOID(oid) {
-			return nil, false
+			return false
 		}
 		ids[oid] = patchID
 	}
-	return ids, true
+	for _, c := range commits {
+		c.patchID = ids[c.oid]
+	}
+	return true
+}
+
+// historyLogArgs returns `git log` arguments that keep the user's config
+// from changing the output gh-sync parses, followed by extra.
+func historyLogArgs(extra ...string) []string {
+	return append([]string{"log", "--no-decorate", "--no-notes", "--no-show-signature", "--no-color"}, extra...)
 }
 
 func isCommitOID(oid string) bool {
