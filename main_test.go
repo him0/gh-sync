@@ -735,6 +735,52 @@ func TestRunLooksUpSquashMergedBranchesTogether(t *testing.T) {
 	f.assertBranchAt("feature-c", f.sha(f.upstream, "feature-c"))
 }
 
+// TestRunKeepsBranchMovedBeforeDeletion checks that a branch is deleted only
+// while it still points at the tip the decision was made for: a commit added
+// during the pull request lookup must not be deleted unchecked.
+func TestRunKeepsBranchMovedBeforeDeletion(t *testing.T) {
+	for _, checkedOut := range []bool{false, true} {
+		t.Run(fmt.Sprintf("checkedOut=%v", checkedOut), func(t *testing.T) {
+			f := newSyncFixture(t)
+			f.pushUpstreamBranch("feature", "feature-1")
+			f.trackRemoteBranch("feature")
+			tip := f.sha(f.local, "feature")
+			if checkedOut {
+				f.localGit("checkout", "--quiet", "feature")
+			}
+			f.squashMergeAndDelete("feature")
+
+			var calls []prLookup
+			stub := stubMergedPRs(map[string][]mergedPR{
+				"feature": {{Number: 123, HeadRefOid: tip}},
+			}, &calls)
+			var moved string
+			f.findMergedPRs = func(cfg runConfig, remote Remote, heads []string) (map[string][]mergedPR, error) {
+				// Another terminal commits on the branch while gh runs.
+				moved = f.localGit("commit-tree", "-p", tip, "-m", "late commit", tip+"^{tree}")
+				f.localGit("update-ref", "refs/heads/feature", moved, tip)
+				return stub(cfg, remote, heads)
+			}
+			res := f.sync()
+			if res.err != nil {
+				t.Fatalf("run() error: %v", res.err)
+			}
+
+			assertContains(t, "stderr", res.stderr, fmt.Sprintf("warning: 'feature' moved to %s after it was checked; not deleted", moved[:7]))
+			assertNotContains(t, "stdout", res.stdout, "Deleted branch feature")
+			assertNotContains(t, "stdout", res.stdout, "Switched to branch")
+			f.assertBranchAt("feature", moved)
+			want := "main"
+			if checkedOut {
+				want = "feature"
+			}
+			if f.currentBranch() != want {
+				t.Errorf("current branch = %q, want %s", f.currentBranch(), want)
+			}
+		})
+	}
+}
+
 // TestRunDeletesBranchBehindMergedPR checks that a branch whose tip is one of
 // a merged pull request's commits, but not its head, is deleted: commits were
 // pushed to the pull request from elsewhere before it was merged, and the

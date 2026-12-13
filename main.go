@@ -1008,6 +1008,12 @@ func inOtherWorktree(branch, worktreePath, currentBranch string) bool {
 // failure. The main worktree can't be removed at all (gh-sync may be running
 // in a linked one), so a branch checked out there is recorded as by default.
 func deleteBranch(cfg runConfig, branch, oldCommit, worktreePath, reason string, currentBranch *string, remoteName, defaultBranch string) error {
+	// The decision to delete was made for oldCommit. Something else (another
+	// terminal, an editor) may have moved the branch since it was read, which
+	// can be seconds ago after a fetch and a pull request lookup.
+	if branchMoved(cfg, branch, oldCommit) {
+		return nil
+	}
 	if inOtherWorktree(branch, worktreePath, *currentBranch) {
 		if !cfg.removeWorktrees || worktreePath == cfg.report.worktreeInfo().main {
 			cfg.report.notDeleted = append(cfg.report.notDeleted, worktreeSkip{branch: branch, path: worktreePath})
@@ -1035,12 +1041,36 @@ func deleteBranch(cfg runConfig, branch, oldCommit, worktreePath, reason string,
 		printChange(cfg, "%sWould delete branch %s%s%s (was %s%s).\n", cfg.stdoutColors.red, cfg.stdoutColors.lightRed, branch, cfg.stdoutColors.reset, shortSHA(oldCommit), reason)
 		return nil
 	}
+	// Checked again right before the deletion, since removing a worktree
+	// or switching branches above takes time too. `git branch -D` has no
+	// expected-old-value argument, and `git update-ref -d` with one would
+	// not refuse a branch checked out in a worktree, so this narrows the
+	// window instead of closing it.
+	if branchMoved(cfg, branch, oldCommit) {
+		return nil
+	}
 	if err := runGitSilent(cfg, "branch", "-D", branch); err != nil {
 		printWarning(cfg, "couldn't delete '%s': %s", branch, err.Error())
 		return err
 	}
 	printChange(cfg, "%sDeleted branch %s%s%s (was %s%s).\n", cfg.stdoutColors.red, cfg.stdoutColors.lightRed, branch, cfg.stdoutColors.reset, shortSHA(oldCommit), reason)
 	return nil
+}
+
+// branchMoved reports whether branch no longer points at oldCommit, the tip
+// the decision to delete it was made for, and warns that it is kept if so.
+func branchMoved(cfg runConfig, branch, oldCommit string) bool {
+	out, err := gitOutput("rev-parse", "--verify", "--quiet", "refs/heads/"+branch)
+	tip := strings.TrimSpace(string(out))
+	switch {
+	case err != nil:
+		printWarning(cfg, "'%s' could not be read again before deleting it; not deleted", branch)
+	case tip != oldCommit:
+		printWarning(cfg, "'%s' moved to %s after it was checked; not deleted", branch, shortSHA(tip))
+	default:
+		return false
+	}
+	return true
 }
 
 // removeWorktree removes the worktree at path, in which branch is checked
