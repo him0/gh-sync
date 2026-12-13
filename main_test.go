@@ -735,6 +735,52 @@ func TestRunLooksUpSquashMergedBranchesTogether(t *testing.T) {
 	f.assertBranchAt("feature-c", f.sha(f.upstream, "feature-c"))
 }
 
+// TestRunKeepsBranchMovedBeforeDeletion checks that a branch is deleted only
+// while it still points at the tip the decision was made for: a commit added
+// during the pull request lookup must not be deleted unchecked.
+func TestRunKeepsBranchMovedBeforeDeletion(t *testing.T) {
+	for _, checkedOut := range []bool{false, true} {
+		t.Run(fmt.Sprintf("checkedOut=%v", checkedOut), func(t *testing.T) {
+			f := newSyncFixture(t)
+			f.pushUpstreamBranch("feature", "feature-1")
+			f.trackRemoteBranch("feature")
+			tip := f.sha(f.local, "feature")
+			if checkedOut {
+				f.localGit("checkout", "--quiet", "feature")
+			}
+			f.squashMergeAndDelete("feature")
+
+			var calls []prLookup
+			stub := stubMergedPRs(map[string][]mergedPR{
+				"feature": {{Number: 123, HeadRefOid: tip}},
+			}, &calls)
+			var moved string
+			f.findMergedPRs = func(cfg runConfig, remote Remote, heads []string) (map[string][]mergedPR, error) {
+				// Another terminal commits on the branch while gh runs.
+				moved = f.localGit("commit-tree", "-p", tip, "-m", "late commit", tip+"^{tree}")
+				f.localGit("update-ref", "refs/heads/feature", moved, tip)
+				return stub(cfg, remote, heads)
+			}
+			res := f.sync()
+			if res.err != nil {
+				t.Fatalf("run() error: %v", res.err)
+			}
+
+			assertContains(t, "stderr", res.stderr, fmt.Sprintf("warning: 'feature' moved to %s after it was checked; not deleted", moved[:7]))
+			assertNotContains(t, "stdout", res.stdout, "Deleted branch feature")
+			assertNotContains(t, "stdout", res.stdout, "Switched to branch")
+			f.assertBranchAt("feature", moved)
+			want := "main"
+			if checkedOut {
+				want = "feature"
+			}
+			if f.currentBranch() != want {
+				t.Errorf("current branch = %q, want %s", f.currentBranch(), want)
+			}
+		})
+	}
+}
+
 // TestRunDeletesBranchBehindMergedPR checks that a branch whose tip is one of
 // a merged pull request's commits, but not its head, is deleted: commits were
 // pushed to the pull request from elsewhere before it was merged, and the
@@ -896,7 +942,124 @@ func TestRunKeepsRewrittenBranchWithoutMergedHead(t *testing.T) {
 	}
 }
 
-func TestRunKeepsRewrittenBranchWhenBaseTreeChanges(t *testing.T) {
+// TestRunMatchesRewrittenBranchByPatch checks that rewritten commits are
+// matched by the change they make, so a pull request rebased onto a default
+// branch that gained other files is recognized, while a local commit with no
+// counterpart, even one undone by a revert, still keeps the branch.
+func TestRunMatchesRewrittenBranchByPatch(t *testing.T) {
+	for _, withRevert := range []bool{false, true} {
+		t.Run(fmt.Sprintf("withRevert=%v", withRevert), func(t *testing.T) {
+			f := newSyncFixture(t)
+			f.upstreamGit("checkout", "--quiet", "-b", "feature")
+			writeFile(t, f.upstream, "feature.txt")
+			f.upstreamGit("add", "feature.txt")
+			f.upstreamGit("commit", "--quiet", "-m", "Add feature file")
+			f.upstreamGit("push", "--quiet", "origin", "feature")
+			f.trackRemoteBranch("feature")
+			if withRevert {
+				f.localGit("checkout", "--quiet", "feature")
+				writeFile(t, f.local, "local.txt")
+				f.localGit("add", "local.txt")
+				f.localGit("commit", "--quiet", "-m", "Add local file")
+				f.localGit("revert", "--no-edit", "HEAD")
+				f.localGit("checkout", "--quiet", "main")
+			}
+			tip := f.sha(f.local, "feature")
+
+			f.upstreamGit("checkout", "--quiet", "main")
+			writeFile(t, f.upstream, "unrelated.txt")
+			f.upstreamGit("add", "unrelated.txt")
+			f.upstreamGit("commit", "--quiet", "-m", "Change base tree")
+			f.upstreamGit("rebase", "main", "feature")
+			head := f.sha(f.upstream, "feature")
+			f.upstreamGit("checkout", "--quiet", "main")
+			f.mergeIntoUpstreamMain("feature")
+			f.deleteRemoteBranch("feature")
+
+			var calls []prLookup
+			f.findMergedPRs = stubMergedPRs(map[string][]mergedPR{
+				"feature": {{Number: 12, HeadRefOid: head}},
+			}, &calls)
+			res := f.sync()
+			if res.err != nil {
+				t.Fatalf("run() error: %v", res.err)
+			}
+			if withRevert {
+				assertContains(t, "stderr", res.stderr, "no merged pull request matches it; not deleted")
+				f.assertBranchAt("feature", tip)
+				return
+			}
+			assertContains(t, "stdout", res.stdout, fmt.Sprintf("Deleted branch feature (was %s, merged via #12).", tip[:7]))
+			if f.localBranchExists("feature") {
+				t.Error("branch rebased onto a changed base was kept")
+			}
+		})
+	}
+}
+
+// TestRunKeepsRewrittenBranchUnderDiffConfig checks that diff settings that
+// hide a change, here diff.relative from a subdirectory and a gitlink update
+// with diff.ignoreSubmodules, don't make two different commits look empty and
+// so equal.
+func TestRunKeepsRewrittenBranchUnderDiffConfig(t *testing.T) {
+	for _, gitlink := range []bool{false, true} {
+		t.Run(fmt.Sprintf("gitlink=%v", gitlink), func(t *testing.T) {
+			f := newSyncFixture(t)
+			change := func(dir, value string) {
+				if gitlink {
+					f.gitIn(dir, "update-index", "--add", "--cacheinfo", "160000,"+value+",module")
+				} else {
+					if err := os.WriteFile(filepath.Join(dir, "feature.txt"), []byte(value+"\n"), 0o644); err != nil {
+						t.Fatal(err)
+					}
+					f.gitIn(dir, "add", "feature.txt")
+				}
+				f.gitIn(dir, "commit", "--quiet", "-m", "Change feature")
+			}
+			f.upstreamGit("checkout", "--quiet", "-b", "feature")
+			change(f.upstream, strings.Repeat("1", 40))
+			f.upstreamGit("push", "--quiet", "origin", "feature")
+			f.trackRemoteBranch("feature")
+			tip := f.sha(f.local, "feature")
+
+			// The merged commit has the same message but another change.
+			f.upstreamGit("checkout", "--quiet", "main")
+			f.commit(f.upstream, "Advance base without changing files")
+			f.upstreamGit("checkout", "--quiet", "-B", "feature", "main")
+			change(f.upstream, strings.Repeat("2", 40))
+			head := f.sha(f.upstream, "feature")
+			f.upstreamGit("checkout", "--quiet", "main")
+			f.mergeIntoUpstreamMain("feature")
+			f.upstreamGit("push", "--quiet", "--force", "origin", "feature")
+			f.deleteRemoteBranch("feature")
+
+			if gitlink {
+				f.localGit("config", "diff.ignoreSubmodules", "all")
+			} else {
+				f.localGit("config", "diff.relative", "true")
+				sub := filepath.Join(f.local, "sub")
+				if err := os.Mkdir(sub, 0o755); err != nil {
+					t.Fatal(err)
+				}
+				t.Chdir(sub)
+			}
+			var calls []prLookup
+			f.findMergedPRs = stubMergedPRs(map[string][]mergedPR{
+				"feature": {{Number: 12, HeadRefOid: head}},
+			}, &calls)
+			res := f.sync()
+			if res.err != nil {
+				t.Fatalf("run() error: %v", res.err)
+			}
+			assertContains(t, "stderr", res.stderr, "no merged pull request matches it; not deleted")
+			f.assertBranchAt("feature", tip)
+		})
+	}
+}
+
+// TestRunKeepsRewrittenBranchWithDifferentPatch checks that a rewritten
+// commit with the same message but a different change does not match.
+func TestRunKeepsRewrittenBranchWithDifferentPatch(t *testing.T) {
 	f := newSyncFixture(t)
 	f.upstreamGit("checkout", "--quiet", "-b", "feature")
 	writeFile(t, f.upstream, "feature.txt")
@@ -907,10 +1070,11 @@ func TestRunKeepsRewrittenBranchWhenBaseTreeChanges(t *testing.T) {
 	tip := f.sha(f.local, "feature")
 
 	f.upstreamGit("checkout", "--quiet", "main")
-	writeFile(t, f.upstream, "unrelated.txt")
-	f.upstreamGit("add", "unrelated.txt")
-	f.upstreamGit("commit", "--quiet", "-m", "Change base tree")
+	f.commit(f.upstream, "Advance base without changing files")
 	f.upstreamGit("rebase", "main", "feature")
+	writeFile(t, f.upstream, "other.txt")
+	f.upstreamGit("add", "other.txt")
+	f.upstreamGit("commit", "--quiet", "--amend", "--no-edit")
 	head := f.sha(f.upstream, "feature")
 	f.upstreamGit("checkout", "--quiet", "main")
 	f.mergeIntoUpstreamMain("feature")
@@ -1388,7 +1552,7 @@ func TestLookupMergedPRsSkipsEmptyRequest(t *testing.T) {
 	t.Chdir(setupTestRepo(t))
 	var calls []prLookup
 	cfg := runConfig{findMergedPRs: stubMergedPRs(nil, &calls), report: &syncReport{}}
-	got := lookupMergedPRs(cfg, Remote{Name: "origin"}, "main", "refs/remotes/origin/main", []squashCandidate{{branch: "no-upstream"}})
+	got := lookupMergedPRs(cfg, Remote{Name: "origin"}, "main", "refs/remotes/origin/main", []squashCandidate{{branch: localBranch{name: "no-upstream"}}})
 	if len(calls) != 0 {
 		t.Errorf("findMergedPRs calls = %+v, want none", calls)
 	}
