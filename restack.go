@@ -1,19 +1,22 @@
 package main
 
 import (
+	"bytes"
 	"os/exec"
 	"strconv"
 	"strings"
 )
 
-// Cap the local proof and the history searched from each PR head. Both logs
-// can include one additional commit for the oldest candidate's parent tree.
+// Cap the local proof and the history searched from each PR head.
 const restackHistoryLimit = 200
 
+// restackCommit is a commit of a rewritten branch. patchID is the
+// `git patch-id --stable` of its change, "" when it changes nothing, so a
+// commit rebased onto a base with other changes still matches.
 type restackCommit struct {
-	oid, tree, authorAndMessage string
-	parents                     []string
-	boundary                    bool
+	oid, patchID, authorAndMessage string
+	parents                        []string
+	boundary                       bool
 }
 
 func matchRewrittenPR(prs []mergedPR, c squashCandidate, defaultRef string) int {
@@ -38,7 +41,7 @@ func matchRewrittenPR(prs []mergedPR, c squashCandidate, defaultRef string) int 
 				}
 			}
 		}
-		if matchesRestackHistory(local, readRestackHistory(restackHistoryLimit+1, pr.HeadRefOid), pr) {
+		if matchesRestackHistory(local, readRestackHistory(restackHistoryLimit, pr.HeadRefOid), pr) {
 			return pr.Number
 		}
 	}
@@ -47,16 +50,15 @@ func matchRewrittenPR(prs []mergedPR, c squashCandidate, defaultRef string) int 
 
 func matchesRestackHistory(local, merged []restackCommit, pr mergedPR) bool {
 	byOID := make(map[string]restackCommit, len(merged))
-	for i, commit := range merged {
-		if i == restackHistoryLimit {
-			// The extra record supplies only a parent tree, not a match.
-			commit.parents = nil
-		}
+	for _, commit := range merged {
 		byOID[commit.oid] = commit
 	}
+	// A commit matches when it makes the same change, by the same author,
+	// with the same message. Where it sits does not matter, so the base it
+	// was rebased onto may have gained other changes.
 	matchParent := func(oid string, i int) string {
-		commit := byOID[oid]
-		if len(commit.parents) == 1 && commit.tree == local[i].tree && commit.authorAndMessage == local[i].authorAndMessage && byOID[commit.parents[0]].tree == local[i+1].tree {
+		commit, ok := byOID[oid]
+		if ok && len(commit.parents) == 1 && commit.patchID == local[i].patchID && commit.authorAndMessage == local[i].authorAndMessage {
 			return commit.parents[0]
 		}
 		return ""
@@ -119,13 +121,45 @@ func readRestackHistory(limit int, revs ...string) []restackCommit {
 		}
 		commits = append(commits, restackCommit{
 			oid:              markedOID[1:],
-			tree:             fields[i+1],
 			parents:          strings.Fields(fields[i+2]),
 			authorAndMessage: fields[i+3],
 			boundary:         markedOID[0] == '-',
 		})
 	}
+	patchIDs, ok := readPatchIDs(limit, revs...)
+	if !ok {
+		return nil
+	}
+	for i := range commits {
+		commits[i].patchID = patchIDs[commits[i].oid]
+	}
 	return commits
+}
+
+// readPatchIDs returns the stable patch IDs of the commits `git log` lists
+// for revs, by commit. A commit that changes nothing, or a merge, has none.
+func readPatchIDs(limit int, revs ...string) (map[string]string, bool) {
+	args := []string{"log", "--no-decorate", "--no-notes", "--no-show-signature", "--no-color", "--no-ext-diff", "--no-textconv", "--patch", "--format=commit %H", "--max-count=" + strconv.Itoa(limit)}
+	args = append(args, revs...)
+	patches, err := localHistoryCommand(append(args, "--")...).Output()
+	if err != nil {
+		return nil, false
+	}
+	cmd := localHistoryCommand("patch-id", "--stable")
+	cmd.Stdin = bytes.NewReader(patches)
+	out, err := cmd.Output()
+	if err != nil {
+		return nil, false
+	}
+	ids := make(map[string]string)
+	for line := range strings.Lines(string(out)) {
+		patchID, oid, found := strings.Cut(strings.TrimSpace(line), " ")
+		if !found || !isCommitOID(oid) {
+			return nil, false
+		}
+		ids[oid] = patchID
+	}
+	return ids, true
 }
 
 func isCommitOID(oid string) bool {

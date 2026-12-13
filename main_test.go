@@ -942,7 +942,64 @@ func TestRunKeepsRewrittenBranchWithoutMergedHead(t *testing.T) {
 	}
 }
 
-func TestRunKeepsRewrittenBranchWhenBaseTreeChanges(t *testing.T) {
+// TestRunMatchesRewrittenBranchByPatch checks that rewritten commits are
+// matched by the change they make, so a pull request rebased onto a default
+// branch that gained other files is recognized, while a local commit with no
+// counterpart, even one undone by a revert, still keeps the branch.
+func TestRunMatchesRewrittenBranchByPatch(t *testing.T) {
+	for _, withRevert := range []bool{false, true} {
+		t.Run(fmt.Sprintf("withRevert=%v", withRevert), func(t *testing.T) {
+			f := newSyncFixture(t)
+			f.upstreamGit("checkout", "--quiet", "-b", "feature")
+			writeFile(t, f.upstream, "feature.txt")
+			f.upstreamGit("add", "feature.txt")
+			f.upstreamGit("commit", "--quiet", "-m", "Add feature file")
+			f.upstreamGit("push", "--quiet", "origin", "feature")
+			f.trackRemoteBranch("feature")
+			if withRevert {
+				f.localGit("checkout", "--quiet", "feature")
+				writeFile(t, f.local, "local.txt")
+				f.localGit("add", "local.txt")
+				f.localGit("commit", "--quiet", "-m", "Add local file")
+				f.localGit("revert", "--no-edit", "HEAD")
+				f.localGit("checkout", "--quiet", "main")
+			}
+			tip := f.sha(f.local, "feature")
+
+			f.upstreamGit("checkout", "--quiet", "main")
+			writeFile(t, f.upstream, "unrelated.txt")
+			f.upstreamGit("add", "unrelated.txt")
+			f.upstreamGit("commit", "--quiet", "-m", "Change base tree")
+			f.upstreamGit("rebase", "main", "feature")
+			head := f.sha(f.upstream, "feature")
+			f.upstreamGit("checkout", "--quiet", "main")
+			f.mergeIntoUpstreamMain("feature")
+			f.deleteRemoteBranch("feature")
+
+			var calls []prLookup
+			f.findMergedPRs = stubMergedPRs(map[string][]mergedPR{
+				"feature": {{Number: 12, HeadRefOid: head}},
+			}, &calls)
+			res := f.sync()
+			if res.err != nil {
+				t.Fatalf("run() error: %v", res.err)
+			}
+			if withRevert {
+				assertContains(t, "stderr", res.stderr, "no merged pull request matches it; not deleted")
+				f.assertBranchAt("feature", tip)
+				return
+			}
+			assertContains(t, "stdout", res.stdout, fmt.Sprintf("Deleted branch feature (was %s, merged via #12).", tip[:7]))
+			if f.localBranchExists("feature") {
+				t.Error("branch rebased onto a changed base was kept")
+			}
+		})
+	}
+}
+
+// TestRunKeepsRewrittenBranchWithDifferentPatch checks that a rewritten
+// commit with the same message but a different change does not match.
+func TestRunKeepsRewrittenBranchWithDifferentPatch(t *testing.T) {
 	f := newSyncFixture(t)
 	f.upstreamGit("checkout", "--quiet", "-b", "feature")
 	writeFile(t, f.upstream, "feature.txt")
@@ -953,10 +1010,11 @@ func TestRunKeepsRewrittenBranchWhenBaseTreeChanges(t *testing.T) {
 	tip := f.sha(f.local, "feature")
 
 	f.upstreamGit("checkout", "--quiet", "main")
-	writeFile(t, f.upstream, "unrelated.txt")
-	f.upstreamGit("add", "unrelated.txt")
-	f.upstreamGit("commit", "--quiet", "-m", "Change base tree")
+	f.commit(f.upstream, "Advance base without changing files")
 	f.upstreamGit("rebase", "main", "feature")
+	writeFile(t, f.upstream, "other.txt")
+	f.upstreamGit("add", "other.txt")
+	f.upstreamGit("commit", "--quiet", "--amend", "--no-edit")
 	head := f.sha(f.upstream, "feature")
 	f.upstreamGit("checkout", "--quiet", "main")
 	f.mergeIntoUpstreamMain("feature")
