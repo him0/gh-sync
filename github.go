@@ -80,12 +80,12 @@ func lookupMergedPRs(cfg runConfig, remote Remote, base, defaultRef string, cand
 	var heads []string
 	seen := make(map[string]bool)
 	for _, c := range candidates {
-		head, err := upstreamBranchName(c.branch)
+		head, err := upstreamBranchName(c.branch.name)
 		if err != nil {
-			printVerboseNote(cfg, "couldn't look up a merged pull request for '%s': %s", c.branch, err)
+			printVerboseNote(cfg, "couldn't look up a merged pull request for '%s': %s", c.branch.name, err)
 			continue
 		}
-		headOf[c.branch] = head
+		headOf[c.branch.name] = head
 		if !seen[head] {
 			seen[head] = true
 			heads = append(heads, head)
@@ -136,17 +136,17 @@ func lookupMergedPRs(cfg runConfig, remote Remote, base, defaultRef string, cand
 
 	matches := make(map[string]prMatch, len(candidates))
 	for _, c := range candidates {
-		head, ok := headOf[c.branch]
+		head, ok := headOf[c.branch.name]
 		if !ok {
-			matches[c.branch] = prMatch{outcome: prLookupFailed}
+			matches[c.branch.name] = prMatch{outcome: prLookupFailed}
 			continue
 		}
 		prs, ok := found[head]
 		if !ok {
-			matches[c.branch] = prMatch{outcome: prLookupFailed}
+			matches[c.branch.name] = prMatch{outcome: prLookupFailed}
 			continue
 		}
-		matches[c.branch] = matchMergedPR(prs, c, landing)
+		matches[c.branch.name] = matchMergedPR(prs, c, landing)
 	}
 	return matches
 }
@@ -185,7 +185,7 @@ func upstreamBranchName(branch string) (string, error) {
 func matchMergedPR(prs []mergedPR, c squashCandidate, landing prLanding) prMatch {
 	lookupFailed := false
 	for _, pr := range prs {
-		if pr.HeadRefOid != c.tip && !slices.Contains(pr.Commits, c.tip) {
+		if pr.HeadRefOid != c.branch.tip && !slices.Contains(pr.Commits, c.branch.tip) {
 			continue
 		}
 		landed, known := landing.landed(pr, 0)
@@ -201,7 +201,7 @@ func matchMergedPR(prs []mergedPR, c squashCandidate, landing prLanding) prMatch
 		return prMatch{outcome: prLookupFailed}
 	}
 	for _, pr := range prs {
-		if added := commitsAddedAfter(pr.HeadRefOid, c.tip); added > 0 {
+		if added := commitsAddedAfter(pr.HeadRefOid, c.branch.tip); added > 0 {
 			return prMatch{outcome: prCommitsAdded, number: pr.Number, added: added}
 		}
 	}

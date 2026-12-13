@@ -182,9 +182,16 @@ func run(args []string, findMergedPRs mergedPRFinder) error {
 		return err
 	}
 
-	fullDefaultBranch := fmt.Sprintf("refs/remotes/%s/%s", remote.Name, defaultBranch)
-
-	var candidates []squashCandidate
+	s := &syncer{
+		runConfig:         cfg,
+		remote:            remote,
+		defaultBranch:     defaultBranch,
+		fullDefaultBranch: fmt.Sprintf("refs/remotes/%s/%s", remote.Name, defaultBranch),
+		fetched:           fetched,
+		branchToRemote:    branchToRemote,
+		remoteRefs:        refs.remoteRefs,
+		currentBranch:     currentBranch,
+	}
 	for _, branch := range refs.branches {
 		if pattern, ok := matchExclude(excludes, branch.name); ok {
 			printVerboseNote(cfg, "skipping '%s' (excluded by '%s')", branch.name, pattern)
@@ -193,28 +200,28 @@ func run(args []string, findMergedPRs mergedPRFinder) error {
 		if failed[branchToRemote[branch.name]] {
 			continue
 		}
-		if perr := processBranch(cfg, branch, refs.remoteRefs, remote, fetched, branchToRemote, &currentBranch, defaultBranch, fullDefaultBranch, &candidates); perr != nil {
+		if perr := s.processBranch(branch); perr != nil {
 			hadFailure = true
 		}
 	}
 
 	// Gone branches whose commits are not in the default branch are looked
 	// up together, so the number of gh requests doesn't grow with them.
-	if len(candidates) > 0 {
-		matches := lookupMergedPRs(cfg, remote, defaultBranch, fullDefaultBranch, candidates)
-		for _, c := range candidates {
-			m := matches[c.branch]
+	if len(s.candidates) > 0 {
+		matches := lookupMergedPRs(cfg, remote, defaultBranch, s.fullDefaultBranch, s.candidates)
+		for _, c := range s.candidates {
+			m := matches[c.branch.name]
 			if m.outcome != prMerged {
-				printWarning(cfg, "'%s' was deleted on %s, but %s; not deleted", c.branch, branchToRemote[c.branch], keptReason(c, m, defaultBranch))
+				printWarning(cfg, "'%s' was deleted on %s, but %s; not deleted", c.branch.name, branchToRemote[c.branch.name], keptReason(c, m, defaultBranch))
 				continue
 			}
-			if derr := deleteBranch(cfg, c.branch, c.tip, c.worktreePath, fmt.Sprintf(", merged via #%d", m.number), &currentBranch, remote.Name, defaultBranch); derr != nil {
+			if derr := s.deleteBranch(c.branch, fmt.Sprintf(", merged via #%d", m.number)); derr != nil {
 				hadFailure = true
 			}
 		}
 	}
 
-	printWorktreeSkips(cfg)
+	s.printWorktreeSkips()
 
 	if hadFailure {
 		return fmt.Errorf("one or more branches failed to sync")

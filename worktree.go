@@ -19,12 +19,12 @@ type worktreeInfo struct {
 // worktreeInfo returns the repository's worktrees as they were when it was
 // first called. Removing a worktree later doesn't change what callers use it
 // for: the main worktree stays, and a removed one is not looked up again.
-func (r *syncReport) worktreeInfo() worktreeInfo {
-	if r.worktrees == nil {
+func (s *syncer) worktreeInfo() worktreeInfo {
+	if s.worktrees == nil {
 		info := readWorktreeInfo()
-		r.worktrees = &info
+		s.worktrees = &info
 	}
-	return *r.worktrees
+	return *s.worktrees
 }
 
 // worktreeSkip is a branch left alone because it is checked out in another
@@ -49,8 +49,9 @@ func inOtherWorktree(branch, worktreePath, currentBranch string) bool {
 // refuses a worktree with modified or untracked files and a locked one. It
 // does delete ignored files, and it can't know whether a shell or an agent is
 // still running in the worktree; that is why removing worktrees is opt-in.
-func removeWorktree(cfg runConfig, branch, path string) bool {
-	info := cfg.report.worktreeInfo()
+func (s *syncer) removeWorktree(branch, path string) bool {
+	cfg := s.runConfig
+	info := s.worktreeInfo()
 	// Worked out before the removal: symlinks can't be resolved afterwards.
 	shown := displayWorktreePath(path, info.main)
 	var refusal string
@@ -140,12 +141,12 @@ func predictRemoveRefusal(path string, locked bool) string {
 //
 // With cfg.removeWorktrees the only branches not deleted here are those
 // checked out in the main worktree, so the hint is about that instead.
-func printWorktreeSkips(cfg runConfig) {
-	r := cfg.report
+func (s *syncer) printWorktreeSkips() {
+	cfg, r := s.runConfig, s.report
 	if len(r.notDeleted) == 0 && len(r.notUpdated) == 0 {
 		return
 	}
-	mainWorktree := r.worktreeInfo().main
+	mainWorktree := s.worktreeInfo().main
 	if n := len(r.notDeleted); n > 0 {
 		printWarning(cfg, "%s; not deleted:\n%s",
 			pluralize(n, "merged branch is still checked out in another worktree", "merged branches are still checked out in other worktrees"),

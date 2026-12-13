@@ -29,7 +29,10 @@ import (
 //
 // report records what was printed, so run() can tell whether the sync left
 // everything as it was, and collects the branches skipped because of another
-// worktree, which are reported together at the end.
+// worktree, which are reported together at the end. It is a pointer so the
+// print helpers can add to it from any copy of a runConfig.
+//
+// The state of one sync, as opposed to its settings, is in syncer.
 type runConfig struct {
 	stdoutColors    colorConfig
 	stderrColors    colorConfig
@@ -42,8 +45,7 @@ type runConfig struct {
 	report          *syncReport
 }
 
-// syncReport is shared by every copy of a runConfig, so processBranch and
-// deleteBranch can add to it without another parameter.
+// syncReport accumulates the result of one sync.
 type syncReport struct {
 	changed bool // a branch update, deletion or switch was printed
 	warned  bool // a warning was printed
@@ -52,6 +54,27 @@ type syncReport struct {
 	// they were found. printWorktreeSkips reports them.
 	notDeleted []worktreeSkip
 	notUpdated []worktreeSkip
+}
+
+// syncer is the state of one sync of the repository against remote, built by
+// run() once the remotes are fetched, so run() stays re-entrant.
+type syncer struct {
+	runConfig
+	remote            Remote
+	defaultBranch     string // the default branch's name on remote
+	fullDefaultBranch string // its remote-tracking ref
+	// fetched are the remotes fetched in this sync, by name.
+	fetched map[string]bool
+	// branchToRemote maps a local branch to the remote it tracks.
+	branchToRemote map[string]string
+	// remoteRefs are the remote-tracking refs of the fetched remotes.
+	remoteRefs map[string]bool
+	// currentBranch is the branch checked out in the current worktree, ""
+	// when HEAD is detached. deleteBranch changes it when it switches.
+	currentBranch string
+	// candidates are the gone branches processBranch left for a pull
+	// request lookup.
+	candidates []squashCandidate
 	// worktrees is read by worktreeInfo on first use, so `git worktree list`
 	// runs at most once per sync, and only when a worktree is in the way.
 	worktrees *worktreeInfo
@@ -74,11 +97,12 @@ func (r *syncReport) upToDate() bool {
 // messages are printed inline.
 //
 // A gone branch whose commits are not in the default branch is appended to
-// candidates instead; run() decides on those after a pull request lookup.
-func processBranch(cfg runConfig, b localBranch, remoteRefs map[string]bool, remote Remote, fetched map[string]bool, branchToRemote map[string]string, currentBranch *string, defaultBranch, fullDefaultBranch string, candidates *[]squashCandidate) error {
+// s.candidates instead; run() decides on those after a pull request lookup.
+func (s *syncer) processBranch(b localBranch) error {
+	cfg := s.runConfig
 	branch := b.name
 	fullBranch := fmt.Sprintf("refs/heads/%s", branch)
-	sameName := fmt.Sprintf("refs/remotes/%s/%s", remote.Name, branch)
+	sameName := fmt.Sprintf("refs/remotes/%s/%s", s.remote.Name, branch)
 	remoteBranch := ""
 	gone := false
 	// ahead and behind are known from for-each-ref when comparing against the
@@ -86,8 +110,8 @@ func processBranch(cfg runConfig, b localBranch, remoteRefs map[string]bool, rem
 	counted := false
 	var ahead, behind int
 
-	if tracked := branchToRemote[branch]; fetched[tracked] {
-		// The branch tracks the main remote or another remote fetched above
+	if tracked := s.branchToRemote[branch]; s.fetched[tracked] {
+		// The branch tracks the main remote or another remote s.fetched above
 		// (e.g. a fork's origin): compare it with its own upstream.
 		trackedSameName := fmt.Sprintf("refs/remotes/%s/%s", tracked, branch)
 		if b.upstream != "" && !b.gone {
@@ -97,7 +121,7 @@ func processBranch(cfg runConfig, b localBranch, remoteRefs map[string]bool, rem
 			// While a same-named remote branch still exists, a missing
 			// upstream points at broken config rather than a deleted branch:
 			// skip it, so a config typo can't lead to deleting it below.
-			if remoteRefs[trackedSameName] {
+			if s.remoteRefs[trackedSameName] {
 				printWarning(cfg, "'%s' upstream config is broken; skipping", branch)
 				return nil
 			}
@@ -114,14 +138,14 @@ func processBranch(cfg runConfig, b localBranch, remoteRefs map[string]bool, rem
 			// and was pruned, so the branch was deleted on the remote.
 			gone = true
 		}
-	} else if remoteRefs[sameName] {
+	} else if s.remoteRefs[sameName] {
 		remoteBranch = sameName
-		if branchToRemote[branch] == "" {
+		if s.branchToRemote[branch] == "" {
 			// No upstream config, but a same-named ref exists on the main
 			// remote. Fast-forward by name match (mirrors hub sync), but emit
 			// a hint so the user knows two unrelated branches with the same
 			// name are being treated as related.
-			printVerboseNote(cfg, "'%s' has no upstream config; matching by name against %s/%s", branch, remote.Name, branch)
+			printVerboseNote(cfg, "'%s' has no upstream config; matching by name against %s/%s", branch, s.remote.Name, branch)
 		}
 	}
 
@@ -139,17 +163,17 @@ func processBranch(cfg runConfig, b localBranch, remoteRefs map[string]bool, rem
 			return nil
 		case ahead == 0 && behind > 0:
 			oldCommit := b.tip
-			if inOtherWorktree(branch, b.worktreePath, *currentBranch) {
+			if inOtherWorktree(branch, b.worktreePath, s.currentBranch) {
 				// git refuses to move it; report it instead of failing.
-				cfg.report.notUpdated = append(cfg.report.notUpdated, worktreeSkip{branch: branch, path: b.worktreePath})
+				s.report.notUpdated = append(s.report.notUpdated, worktreeSkip{branch: branch, path: b.worktreePath})
 				return nil
 			}
-			if cfg.dryRun {
-				printChange(cfg, "%sWould update branch %s%s%s (was %s).\n", cfg.stdoutColors.green, cfg.stdoutColors.lightGreen, branch, cfg.stdoutColors.reset, shortSHA(oldCommit))
+			if s.dryRun {
+				printChange(cfg, "%sWould update branch %s%s%s (was %s).\n", s.stdoutColors.green, s.stdoutColors.lightGreen, branch, s.stdoutColors.reset, shortSHA(oldCommit))
 				return nil
 			}
 			var updateErr error
-			if branch == *currentBranch {
+			if branch == s.currentBranch {
 				updateErr = runGitSilent(cfg, "merge", "--ff-only", "--quiet", remoteBranch)
 			} else {
 				// `branch -f` (unlike update-ref) refuses to move a ref that
@@ -161,7 +185,7 @@ func processBranch(cfg runConfig, b localBranch, remoteRefs map[string]bool, rem
 				printWarning(cfg, "couldn't fast-forward '%s': %s", branch, updateErr.Error())
 				return updateErr
 			}
-			printChange(cfg, "%sUpdated branch %s%s%s (was %s).\n", cfg.stdoutColors.green, cfg.stdoutColors.lightGreen, branch, cfg.stdoutColors.reset, shortSHA(oldCommit))
+			printChange(cfg, "%sUpdated branch %s%s%s (was %s).\n", s.stdoutColors.green, s.stdoutColors.lightGreen, branch, s.stdoutColors.reset, shortSHA(oldCommit))
 		default:
 			against := strings.TrimPrefix(remoteBranch, "refs/remotes/")
 			if behind == 0 {
@@ -177,63 +201,65 @@ func processBranch(cfg runConfig, b localBranch, remoteRefs map[string]bool, rem
 		return nil
 	}
 
-	ahead, _, err := getCommitDifference(fullBranch, fullDefaultBranch)
+	ahead, _, err := getCommitDifference(fullBranch, s.fullDefaultBranch)
 	if err != nil {
-		printWarning(cfg, "couldn't compare '%s' against '%s': %s", branch, fullDefaultBranch, err.Error())
+		printWarning(cfg, "couldn't compare '%s' against '%s': %s", branch, s.fullDefaultBranch, err.Error())
 		return err
 	}
 	if ahead != 0 {
 		// A merged pull request can account for commits rewritten by a
 		// squash, rebase, or force-push.
-		*candidates = append(*candidates, squashCandidate{branch: branch, tip: b.tip, worktreePath: b.worktreePath, ahead: ahead})
+		s.candidates = append(s.candidates, squashCandidate{branch: b, ahead: ahead})
 		return nil
 	}
-	return deleteBranch(cfg, branch, b.tip, b.worktreePath, "", currentBranch, remote.Name, defaultBranch)
+	return s.deleteBranch(b, "")
 }
 
-// deleteBranch deletes branch, checking out defaultBranch first when branch
-// is checked out. reason is appended to the "(was <sha>" part of the message.
+// deleteBranch deletes b, checking out the default branch first when b is
+// the current branch. reason is appended to the "(was <sha>" part of the message.
 // With --dry-run it only reports what it would do.
 //
-// A branch checked out in another worktree (worktreePath) can't be deleted
+// A branch checked out in another worktree (b.worktreePath) can't be deleted
 // while that worktree exists. By default it is kept and recorded in the
 // report for the warning that printWorktreeSkips prints. With
-// cfg.removeWorktrees the worktree is removed first; when it can't be, the
+// s.removeWorktrees the worktree is removed first; when it can't be, the
 // branch is kept with a warning of its own, which is a skip and not a
 // failure. The main worktree can't be removed at all (gh-sync may be running
 // in a linked one), so a branch checked out there is recorded as by default.
-func deleteBranch(cfg runConfig, branch, oldCommit, worktreePath, reason string, currentBranch *string, remoteName, defaultBranch string) error {
+func (s *syncer) deleteBranch(b localBranch, reason string) error {
+	cfg := s.runConfig
+	branch, oldCommit, worktreePath := b.name, b.tip, b.worktreePath
 	// The decision to delete was made for oldCommit. Something else (another
 	// terminal, an editor) may have moved the branch since it was read, which
 	// can be seconds ago after a fetch and a pull request lookup.
 	if branchMoved(cfg, branch, oldCommit) {
 		return nil
 	}
-	if inOtherWorktree(branch, worktreePath, *currentBranch) {
-		if !cfg.removeWorktrees || worktreePath == cfg.report.worktreeInfo().main {
-			cfg.report.notDeleted = append(cfg.report.notDeleted, worktreeSkip{branch: branch, path: worktreePath})
+	if inOtherWorktree(branch, worktreePath, s.currentBranch) {
+		if !s.removeWorktrees || worktreePath == s.worktreeInfo().main {
+			s.report.notDeleted = append(s.report.notDeleted, worktreeSkip{branch: branch, path: worktreePath})
 			return nil
 		}
-		if !removeWorktree(cfg, branch, worktreePath) {
+		if !s.removeWorktree(branch, worktreePath) {
 			return nil
 		}
 	}
-	if branch == *currentBranch {
-		if cfg.dryRun {
-			printChange(cfg, "Would switch to branch %s.\n", defaultBranch)
+	if branch == s.currentBranch {
+		if s.dryRun {
+			printChange(cfg, "Would switch to branch %s.\n", s.defaultBranch)
 		} else {
-			if err := runGitSilent(cfg, checkoutDefaultBranchArgs(remoteName, defaultBranch)...); err != nil {
-				printWarning(cfg, "couldn't checkout '%s': %s", defaultBranch, err.Error())
+			if err := runGitSilent(cfg, checkoutDefaultBranchArgs(s.remote.Name, s.defaultBranch)...); err != nil {
+				printWarning(cfg, "couldn't checkout '%s': %s", s.defaultBranch, err.Error())
 				return err
 			}
-			printChange(cfg, "Switched to branch %s.\n", defaultBranch)
+			printChange(cfg, "Switched to branch %s.\n", s.defaultBranch)
 		}
 		// In dry-run mode only the in-memory value changes, so later branches
 		// are evaluated as they would be in a real run; HEAD is not touched.
-		*currentBranch = defaultBranch
+		s.currentBranch = s.defaultBranch
 	}
-	if cfg.dryRun {
-		printChange(cfg, "%sWould delete branch %s%s%s (was %s%s).\n", cfg.stdoutColors.red, cfg.stdoutColors.lightRed, branch, cfg.stdoutColors.reset, shortSHA(oldCommit), reason)
+	if s.dryRun {
+		printChange(cfg, "%sWould delete branch %s%s%s (was %s%s).\n", s.stdoutColors.red, s.stdoutColors.lightRed, branch, s.stdoutColors.reset, shortSHA(oldCommit), reason)
 		return nil
 	}
 	// Checked again right before the deletion, since removing a worktree
@@ -248,7 +274,7 @@ func deleteBranch(cfg runConfig, branch, oldCommit, worktreePath, reason string,
 		printWarning(cfg, "couldn't delete '%s': %s", branch, err.Error())
 		return err
 	}
-	printChange(cfg, "%sDeleted branch %s%s%s (was %s%s).\n", cfg.stdoutColors.red, cfg.stdoutColors.lightRed, branch, cfg.stdoutColors.reset, shortSHA(oldCommit), reason)
+	printChange(cfg, "%sDeleted branch %s%s%s (was %s%s).\n", s.stdoutColors.red, s.stdoutColors.lightRed, branch, s.stdoutColors.reset, shortSHA(oldCommit), reason)
 	return nil
 }
 
@@ -284,8 +310,6 @@ func checkoutDefaultBranchArgs(remoteName, defaultBranch string) []string {
 // branch. It is deleted only if a merged pull request accounts for its
 // commits (see matchMergedPR).
 type squashCandidate struct {
-	branch       string
-	tip          string
-	worktreePath string
-	ahead        int // commits that are not in the default branch
+	branch localBranch
+	ahead  int // commits that are not in the default branch
 }

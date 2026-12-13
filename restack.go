@@ -31,7 +31,7 @@ func matchRewrittenPR(prs []mergedPR, c squashCandidate, defaultRef string) int 
 			continue
 		}
 		if local == nil {
-			local = readRestackHistory(c.ahead+1, "--boundary", c.tip, "--not", defaultRef)
+			local = readRestackHistory(c.ahead+1, "--boundary", c.branch.tip, "--not", defaultRef)
 			if len(local) != c.ahead+1 || !local[c.ahead].boundary {
 				return 0
 			}
