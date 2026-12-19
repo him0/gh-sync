@@ -67,6 +67,8 @@ type syncer struct {
 	fetched map[string]bool
 	// branchToRemote maps a local branch to the remote it tracks.
 	branchToRemote map[string]string
+	// remoteRefspecs are the fetch refspecs of remote.
+	remoteRefspecs []string
 	// remoteRefs are the remote-tracking refs of the fetched remotes.
 	remoteRefs map[string]bool
 	// currentBranch is the branch checked out in the current worktree, ""
@@ -96,10 +98,11 @@ func (r *syncReport) upToDate() bool {
 // nil. The error is used purely to drive the process exit code — diagnostic
 // messages are printed inline.
 //
-// A gone branch whose commits are not in the default branch, and any branch
-// with no upstream config and no same-named branch on the main remote, is
-// appended to s.candidates instead; run() decides on those after a pull
-// request lookup.
+// A gone branch whose commits are not in the default branch is appended to
+// s.candidates instead, and so is an untracked one: a branch with no upstream
+// config and commits that are not in the default branch, which the main
+// remote's refspecs would fetch but has no same-named branch. run() decides
+// on those after a pull request lookup.
 func (s *syncer) processBranch(b localBranch) error {
 	cfg := s.runConfig
 	branch := b.name
@@ -154,6 +157,11 @@ func (s *syncer) processBranch(b localBranch) error {
 			printVerboseNote(cfg, "'%s' has no upstream config; matching by name against %s/%s", branch, s.remote.Name, branch)
 		}
 	} else if s.branchToRemote[branch] == "" {
+		if !fetchesBranch(s.remoteRefspecs, s.remote.Name, branch) {
+			// The remote may well have it: its absence here proves nothing.
+			printVerboseNote(cfg, "'%s' has no upstream config and %s's fetch refspecs don't cover it; skipping", branch, s.remote.Name)
+			return nil
+		}
 		untracked = true
 	}
 
@@ -214,11 +222,15 @@ func (s *syncer) processBranch(b localBranch) error {
 		printWarning(cfg, "couldn't compare '%s' against '%s': %s", branch, s.fullDefaultBranch, err.Error())
 		return err
 	}
-	if ahead != 0 || untracked {
+	if untracked && ahead == 0 {
+		// A branch just created from the default branch, or from the head
+		// of an old pull request that reused its name, looks the same.
+		printVerboseNote(cfg, "'%s' has no upstream config and no commits that are not in '%s'; skipping", branch, s.defaultBranch)
+		return nil
+	}
+	if ahead != 0 {
 		// A merged pull request can account for commits rewritten by a
-		// squash, rebase, or force-push. An untracked branch is deleted only
-		// when one does: having all its commits in the default branch is
-		// also true of a branch just created from it.
+		// squash, rebase, or force-push.
 		s.candidates = append(s.candidates, squashCandidate{branch: b, ahead: ahead, untracked: untracked})
 		return nil
 	}
@@ -346,9 +358,8 @@ func checkoutDefaultBranchArgs(remoteName, defaultBranch string) []string {
 	return []string{"checkout", "--quiet", "-b", defaultBranch, "--track", "refs/remotes/" + remoteName + "/" + defaultBranch}
 }
 
-// squashCandidate is a gone branch whose commits are not in the default
-// branch, or an untracked branch (no upstream config and no same-named branch
-// on the main remote). It is deleted only if a merged pull request accounts
+// squashCandidate is a gone or untracked branch (see processBranch) whose
+// commits are not in the default branch. It is deleted only if a merged pull request accounts
 // for its commits (see matchMergedPR). An untracked branch is looked up by
 // its own name.
 type squashCandidate struct {

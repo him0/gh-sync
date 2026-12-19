@@ -176,6 +176,12 @@ func run(args []string, findMergedPRs mergedPRFinder) error {
 		return err
 	}
 
+	refspecs, err := fetchRefspecs(remote.Name)
+	if err != nil {
+		printError(cfg.stderrColors, "Failed to read the fetch refspecs of %s: %s", remote.Name, err.Error())
+		return err
+	}
+
 	refs, err := readRefs(slices.Sorted(maps.Keys(fetched)))
 	if err != nil {
 		printError(cfg.stderrColors, "Failed to get local branches: %s", err.Error())
@@ -189,6 +195,7 @@ func run(args []string, findMergedPRs mergedPRFinder) error {
 		fullDefaultBranch: fmt.Sprintf("refs/remotes/%s/%s", remote.Name, defaultBranch),
 		fetched:           fetched,
 		branchToRemote:    branchToRemote,
+		remoteRefspecs:    refspecs,
 		remoteRefs:        refs.remoteRefs,
 		currentBranch:     currentBranch,
 	}

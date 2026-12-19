@@ -2435,12 +2435,14 @@ func TestRunDeletesMergedBranchWithoutUpstream(t *testing.T) {
 // upstream and no same-named remote branch is kept unless a merged pull
 // request accounts for it, with a note only under --verbose: most such
 // branches were never pushed. A branch with no commits of its own is kept
-// too, though all its commits are in the default branch.
+// without a lookup, even when an old pull request of its name ended at its
+// tip, since a branch just created from the default branch looks the same.
 func TestRunKeepsBranchWithoutUpstreamQuietly(t *testing.T) {
 	tests := []struct {
 		name    string
 		commits []string
 		prs     []mergedPR // nil: the lookup fails
+		prAtTip bool       // add a merged pull request whose head is the tip
 		notes   []string
 	}{
 		{
@@ -2450,9 +2452,10 @@ func TestRunKeepsBranchWithoutUpstreamQuietly(t *testing.T) {
 			notes:   []string{"note: 'topic' has no upstream and no same-named branch on origin, and no merged pull request matches it; skipping\n"},
 		},
 		{
-			name:  "just created from main",
-			prs:   []mergedPR{},
-			notes: []string{"note: 'topic' has no upstream and no same-named branch on origin, and no merged pull request matches it; skipping\n"},
+			name:    "just created from main, reusing an old pull request's name",
+			prs:     []mergedPR{},
+			prAtTip: true,
+			notes:   []string{"note: 'topic' has no upstream config and no commits that are not in 'main'; skipping\n"},
 		},
 		{
 			name:    "lookup failed",
@@ -2472,9 +2475,13 @@ func TestRunKeepsBranchWithoutUpstreamQuietly(t *testing.T) {
 			}
 			f.localGit("checkout", "--quiet", "main")
 			tip := f.sha(f.local, "topic")
+			var calls []prLookup
 			if tt.prs != nil {
-				var calls []prLookup
-				f.findMergedPRs = stubMergedPRs(map[string][]mergedPR{"topic": tt.prs}, &calls)
+				prs := tt.prs
+				if tt.prAtTip {
+					prs = append(prs, mergedPR{Number: 8, HeadRefOid: tip})
+				}
+				f.findMergedPRs = stubMergedPRs(map[string][]mergedPR{"topic": prs}, &calls)
 			}
 
 			res := f.sync()
@@ -2495,6 +2502,63 @@ func TestRunKeepsBranchWithoutUpstreamQuietly(t *testing.T) {
 			}
 			assertNotContains(t, "stderr", res.stderr, "warning")
 			f.assertBranchAt("topic", tip)
+			if tt.prAtTip && len(calls) != 0 {
+				t.Errorf("findMergedPRs calls = %+v, want none", calls)
+			}
+		})
+	}
+}
+
+// TestRunKeepsBranchWithoutUpstreamOutsideFetchRefspec checks that a branch
+// with no upstream is kept when the main remote's fetch refspecs don't cover
+// it: the missing remote-tracking ref then doesn't mean that the remote has
+// no such branch, which here still exists.
+func TestRunKeepsBranchWithoutUpstreamOutsideFetchRefspec(t *testing.T) {
+	f := newSyncFixture(t)
+	f.localGit("config", "remote.origin.fetch", "+refs/heads/main:refs/remotes/origin/main")
+	f.localGit("checkout", "--quiet", "-b", "topic")
+	f.commit(f.local, "topic-1")
+	f.localGit("push", "--quiet", "origin", "topic")
+	f.localGit("checkout", "--quiet", "main")
+	tip := f.sha(f.local, "topic")
+
+	var calls []prLookup
+	f.findMergedPRs = stubMergedPRs(map[string][]mergedPR{
+		"topic": {{Number: 9, HeadRefOid: tip}},
+	}, &calls)
+	res := f.sync("--verbose")
+	if res.err != nil {
+		t.Fatalf("run() error: %v", res.err)
+	}
+	assertContains(t, "stderr", res.stderr, "note: 'topic' has no upstream config and origin's fetch refspecs don't cover it; skipping\n")
+	if len(calls) != 0 {
+		t.Errorf("findMergedPRs calls = %+v, want none", calls)
+	}
+	f.assertBranchAt("topic", tip)
+}
+
+func TestFetchesBranch(t *testing.T) {
+	tests := []struct {
+		name     string
+		refspecs []string
+		branch   string
+		want     bool
+	}{
+		{"default", []string{"+refs/heads/*:refs/remotes/origin/*"}, "feature/a", true},
+		{"single branch", []string{"+refs/heads/main:refs/remotes/origin/main"}, "topic", false},
+		{"exact", []string{"+refs/heads/main:refs/remotes/origin/main", "refs/heads/topic:refs/remotes/origin/topic"}, "topic", true},
+		{"prefix glob", []string{"+refs/heads/feature/*:refs/remotes/origin/feature/*"}, "feature/a", true},
+		{"prefix glob, other branch", []string{"+refs/heads/feature/*:refs/remotes/origin/feature/*"}, "topic", false},
+		{"other destination", []string{"+refs/heads/*:refs/remotes/mirror/*"}, "topic", false},
+		{"negative", []string{"+refs/heads/*:refs/remotes/origin/*", "^refs/heads/wip/*"}, "wip/a", false},
+		{"no source", []string{"refs/heads/*"}, "topic", false},
+		{"none", nil, "topic", false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := fetchesBranch(tt.refspecs, "origin", tt.branch); got != tt.want {
+				t.Errorf("fetchesBranch(%q, origin, %q) = %v, want %v", tt.refspecs, tt.branch, got, tt.want)
+			}
 		})
 	}
 }
