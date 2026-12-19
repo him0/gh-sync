@@ -96,8 +96,10 @@ func (r *syncReport) upToDate() bool {
 // nil. The error is used purely to drive the process exit code — diagnostic
 // messages are printed inline.
 //
-// A gone branch whose commits are not in the default branch is appended to
-// s.candidates instead; run() decides on those after a pull request lookup.
+// A gone branch whose commits are not in the default branch, and any branch
+// with no upstream config and no same-named branch on the main remote, is
+// appended to s.candidates instead; run() decides on those after a pull
+// request lookup.
 func (s *syncer) processBranch(b localBranch) error {
 	cfg := s.runConfig
 	branch := b.name
@@ -105,6 +107,10 @@ func (s *syncer) processBranch(b localBranch) error {
 	sameName := fmt.Sprintf("refs/remotes/%s/%s", s.remote.Name, branch)
 	remoteBranch := ""
 	gone := false
+	// untracked: no upstream config and no same-named branch on the main
+	// remote. The branch was never pushed, or was pushed without -u (as
+	// `gh stack push` does) and deleted on the remote after it merged.
+	untracked := false
 	// ahead and behind are known from for-each-ref when comparing against the
 	// upstream; a branch matched by name is compared with rev-list below.
 	counted := false
@@ -147,6 +153,8 @@ func (s *syncer) processBranch(b localBranch) error {
 			// name are being treated as related.
 			printVerboseNote(cfg, "'%s' has no upstream config; matching by name against %s/%s", branch, s.remote.Name, branch)
 		}
+	} else if s.branchToRemote[branch] == "" {
+		untracked = true
 	}
 
 	if remoteBranch != "" {
@@ -197,7 +205,7 @@ func (s *syncer) processBranch(b localBranch) error {
 		return nil
 	}
 
-	if !gone {
+	if !gone && !untracked {
 		return nil
 	}
 
@@ -206,19 +214,22 @@ func (s *syncer) processBranch(b localBranch) error {
 		printWarning(cfg, "couldn't compare '%s' against '%s': %s", branch, s.fullDefaultBranch, err.Error())
 		return err
 	}
-	if ahead != 0 {
+	if ahead != 0 || untracked {
 		// A merged pull request can account for commits rewritten by a
-		// squash, rebase, or force-push.
-		s.candidates = append(s.candidates, squashCandidate{branch: b, ahead: ahead})
+		// squash, rebase, or force-push. An untracked branch is deleted only
+		// when one does: having all its commits in the default branch is
+		// also true of a branch just created from it.
+		s.candidates = append(s.candidates, squashCandidate{branch: b, ahead: ahead, untracked: untracked})
 		return nil
 	}
 	return s.deleteBranch(b, "")
 }
 
 // deleteMergedCandidates deletes each of s.candidates that a merged pull
-// request accounts for, and warns about the rest. Gone branches are looked
-// up together, so the number of gh requests doesn't grow with them. It
-// reports false when a deletion failed.
+// request accounts for, and warns about the rest of the gone branches. The
+// untracked ones are kept with a --verbose note only, since most of them were
+// never pushed. Candidates are looked up together, so the number of gh
+// requests doesn't grow with them. It reports false when a deletion failed.
 func (s *syncer) deleteMergedCandidates() bool {
 	if len(s.candidates) == 0 {
 		return true
@@ -228,6 +239,11 @@ func (s *syncer) deleteMergedCandidates() bool {
 	matches := lookupMergedPRs(cfg, s.remote, s.defaultBranch, s.fullDefaultBranch, s.candidates)
 	for _, c := range s.candidates {
 		m := matches[c.branch.name]
+		if m.outcome != prMerged && c.untracked {
+			// Most untracked branches were never pushed: keep them quietly.
+			printVerboseNote(cfg, "'%s' has no upstream and no same-named branch on %s, and %s; skipping", c.branch.name, s.remote.Name, keptReason(c, m, s.defaultBranch))
+			continue
+		}
 		if m.outcome != prMerged {
 			printWarning(cfg, "'%s' was deleted on %s, but %s; not deleted", c.branch.name, s.branchToRemote[c.branch.name], keptReason(c, m, s.defaultBranch))
 			continue
@@ -331,9 +347,12 @@ func checkoutDefaultBranchArgs(remoteName, defaultBranch string) []string {
 }
 
 // squashCandidate is a gone branch whose commits are not in the default
-// branch. It is deleted only if a merged pull request accounts for its
-// commits (see matchMergedPR).
+// branch, or an untracked branch (no upstream config and no same-named branch
+// on the main remote). It is deleted only if a merged pull request accounts
+// for its commits (see matchMergedPR). An untracked branch is looked up by
+// its own name.
 type squashCandidate struct {
-	branch localBranch
-	ahead  int // commits that are not in the default branch
+	branch    localBranch
+	ahead     int // commits that are not in the default branch
+	untracked bool
 }

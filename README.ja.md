@@ -46,6 +46,7 @@ git リポジトリの中で `gh sync` を実行します。
 | 先行している、または分岐している | 警告を出して残す |
 | upstream が削除済みで、[マージ済み](#マージ済みのブランチ) | 削除する |
 | upstream が削除済みだが、マージされていない | 警告を出して残す |
+| upstream が無く、remote で削除済みで、[マージ済み](#マージ済みのブランチ)(`gh stack push` で push したものなど) | 削除する |
 | 最新、または remote に対応するブランチが無い | 何もしない |
 
 ### マージ済みのブランチ
@@ -56,12 +57,14 @@ upstream が削除されたブランチは、次のいずれかに当てはま�
 - 先頭が、マージ済み pull request の head か、その最後の 100 コミットのいずれかと一致する。squash や rebase でのマージ、GitHub の「Update branch」で pull request より遅れたブランチ、下位の pull request にマージされた stacked PR（下位もマージ済みの場合）がこれに当たります。
 - 直線的な履歴を rebase した(その間にデフォルトブランチが進んでいても構いません)。pull request の head がデフォルトブランチに含まれ、ローカルにしかない各コミットが、変更内容・作者・メッセージの同じマージ済みのコミットと順番どおりに一致する必要があります。stacked PR の場合は、下位の pull request も merge commit でマージされている必要があります。
 
+upstream が無く、main remote に同名のブランチも無いブランチは、上の 2 つ目と 3 つ目の条件でだけマージ済みとみなし、pull request はブランチ名で探します。どれにも当てはまらなければ、何も言わずに残します。こうしたブランチのほとんどは push されていないためです。
+
 pull request は `gh api graphql` で確認します。対象は github.com、`*.ghe.com`、`GH_HOST`、`gh auth login` でログイン済みのホストだけです。確認できなかった場合、その結果が必要なブランチは残します。
 
 ### 安全性
 
 - merge、rebase、強制更新、push は一切しません。すべてのコミットがマージ済みと確認できないブランチは残します。
-- 削除されうるのは、upstream を git が prune した(`[gone]`)ブランチだけです。upstream を一度も設定していないブランチは削除しません。
+- 削除されうるのは、upstream を git が prune した(`[gone]`)ブランチと、upstream が無くマージ済み pull request で説明がつくブランチだけです。一度も push していないブランチは削除しません。
 - 削除するブランチをチェックアウト中の場合は、先にデフォルトブランチへ切り替えます。
 - [別の worktree](#別の-worktree) でチェックアウトされているブランチは更新しません。削除するのは `--remove-worktrees` を付けたときだけです。
 - 更新するのは**ローカル**のブランチだけです。`upstream` と同期した fork を更新するには push してください(例: `git push origin main`)。

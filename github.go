@@ -65,8 +65,9 @@ type prMatch struct {
 const mergedPRChunkSize = 50
 
 // lookupMergedPRs returns, for each candidate branch, how it relates to the
-// merged pull requests from its upstream branch. base is the default branch
-// and defaultRef its remote-tracking ref.
+// merged pull requests from its upstream branch, or from its own name when it
+// is untracked. base is the default branch and defaultRef its remote-tracking
+// ref.
 //
 // A failed request is reported here with a warning, once per distinct reason,
 // so the reason precedes the per-branch warnings the caller prints. A branch
@@ -80,10 +81,13 @@ func lookupMergedPRs(cfg runConfig, remote Remote, base, defaultRef string, cand
 	var heads []string
 	seen := make(map[string]bool)
 	for _, c := range candidates {
-		head, err := upstreamBranchName(c.branch.name)
-		if err != nil {
-			printVerboseNote(cfg, "couldn't look up a merged pull request for '%s': %s", c.branch.name, err)
-			continue
+		head := c.branch.name
+		if !c.untracked {
+			var err error
+			if head, err = upstreamBranchName(c.branch.name); err != nil {
+				printVerboseNote(cfg, "couldn't look up a merged pull request for '%s': %s", c.branch.name, err)
+				continue
+			}
 		}
 		headOf[c.branch.name] = head
 		if !seen[head] {
@@ -96,10 +100,18 @@ func lookupMergedPRs(cfg runConfig, remote Remote, base, defaultRef string, cand
 	// when it has no pull requests, so a missing entry means a failed lookup.
 	found := make(map[string][]mergedPR)
 	reported := make(map[string]bool)
+	// A lookup only for untracked branches is reported with --verbose only:
+	// most of them were never pushed, and a remote that isn't on GitHub would
+	// otherwise warn on every sync.
+	quiet := !slices.ContainsFunc(candidates, func(c squashCandidate) bool { return !c.untracked })
 	reportFailure := func(err error) {
 		if reason := err.Error(); !reported[reason] {
 			reported[reason] = true
-			printWarning(cfg, "couldn't look up merged pull requests: %s", reason)
+			if quiet {
+				printVerboseNote(cfg, "couldn't look up merged pull requests: %s", reason)
+			} else {
+				printWarning(cfg, "couldn't look up merged pull requests: %s", reason)
+			}
 		}
 	}
 	for start := 0; start < len(heads); start += mergedPRChunkSize {
@@ -291,8 +303,14 @@ func keptReason(c squashCandidate, m prMatch, defaultBranch string) string {
 	case prCommitsAdded:
 		return fmt.Sprintf("%s added after it was merged via #%d", pluralize(m.added, "commit was", "commits were"), m.number)
 	case prLookupFailed:
+		if c.untracked {
+			return "pull requests couldn't be looked up"
+		}
 		return notInDefault + " and pull requests couldn't be looked up"
 	default:
+		if c.untracked {
+			return "no merged pull request matches it"
+		}
 		return notInDefault + " and no merged pull request matches it"
 	}
 }
