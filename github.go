@@ -65,34 +65,21 @@ type prMatch struct {
 const mergedPRChunkSize = 50
 
 // lookupMergedPRs returns, for each candidate branch, how it relates to the
-// merged pull requests from its upstream branch, or from its own name when it
-// is untracked. base is the default branch and defaultRef its remote-tracking
-// ref.
+// merged pull requests from its head. base is the default branch and
+// defaultRef its remote-tracking ref.
 //
-// A failed request is reported here with a warning, once per distinct reason,
-// so the reason precedes the per-branch warnings the caller prints. A branch
-// whose upstream name can't be read is only reported with --verbose: that is
-// a problem with the branch's config, not with the lookup as a whole.
+// A failed request is reported here, once per distinct reason, so the reason
+// precedes the per-branch warnings the caller prints. It is a warning unless
+// every candidate is untracked: those are kept with a --verbose note only,
+// and so is the reason.
 func lookupMergedPRs(cfg runConfig, remote Remote, base, defaultRef string, candidates []squashCandidate) map[string]prMatch {
-	// The upstream ref is gone, so @{upstream} can't be resolved; the branch
-	// name on the remote (which may differ from the local name) is still in
-	// branch.<name>.merge. Two local branches may track the same one.
-	headOf := make(map[string]string, len(candidates))
+	// Two local branches may track the same remote branch.
 	var heads []string
 	seen := make(map[string]bool)
 	for _, c := range candidates {
-		head := c.branch.name
-		if !c.untracked {
-			var err error
-			if head, err = upstreamBranchName(c.branch.name); err != nil {
-				printVerboseNote(cfg, "couldn't look up a merged pull request for '%s': %s", c.branch.name, err)
-				continue
-			}
-		}
-		headOf[c.branch.name] = head
-		if !seen[head] {
-			seen[head] = true
-			heads = append(heads, head)
+		if c.head != "" && !seen[c.head] {
+			seen[c.head] = true
+			heads = append(heads, c.head)
 		}
 	}
 
@@ -100,18 +87,16 @@ func lookupMergedPRs(cfg runConfig, remote Remote, base, defaultRef string, cand
 	// when it has no pull requests, so a missing entry means a failed lookup.
 	found := make(map[string][]mergedPR)
 	reported := make(map[string]bool)
-	// A lookup only for untracked branches is reported with --verbose only:
-	// most of them were never pushed, and a remote that isn't on GitHub would
-	// otherwise warn on every sync.
-	quiet := !slices.ContainsFunc(candidates, func(c squashCandidate) bool { return !c.untracked })
+	// Most untracked branches were never pushed, and a remote that isn't on
+	// GitHub would otherwise warn on every sync.
+	report := printWarning
+	if !slices.ContainsFunc(candidates, func(c squashCandidate) bool { return !c.untracked }) {
+		report = printVerboseNote
+	}
 	reportFailure := func(err error) {
 		if reason := err.Error(); !reported[reason] {
 			reported[reason] = true
-			if quiet {
-				printVerboseNote(cfg, "couldn't look up merged pull requests: %s", reason)
-			} else {
-				printWarning(cfg, "couldn't look up merged pull requests: %s", reason)
-			}
+			report(cfg, "couldn't look up merged pull requests: %s", reason)
 		}
 	}
 	for start := 0; start < len(heads); start += mergedPRChunkSize {
@@ -148,12 +133,8 @@ func lookupMergedPRs(cfg runConfig, remote Remote, base, defaultRef string, cand
 
 	matches := make(map[string]prMatch, len(candidates))
 	for _, c := range candidates {
-		head, ok := headOf[c.branch.name]
-		if !ok {
-			matches[c.branch.name] = prMatch{outcome: prLookupFailed}
-			continue
-		}
-		prs, ok := found[head]
+		// No head, or a failed lookup of it.
+		prs, ok := found[c.head]
 		if !ok {
 			matches[c.branch.name] = prMatch{outcome: prLookupFailed}
 			continue
@@ -298,21 +279,17 @@ func commitsAddedAfter(head, tip string) int {
 // keptReason returns the part of the warning that says why candidate c is
 // kept, for a pull request lookup result m other than prMerged.
 func keptReason(c squashCandidate, m prMatch, defaultBranch string) string {
-	notInDefault := fmt.Sprintf("%s not in '%s'", pluralize(c.ahead, "commit is", "commits are"), defaultBranch)
-	switch m.outcome {
-	case prCommitsAdded:
+	if m.outcome == prCommitsAdded {
 		return fmt.Sprintf("%s added after it was merged via #%d", pluralize(m.added, "commit was", "commits were"), m.number)
-	case prLookupFailed:
-		if c.untracked {
-			return "pull requests couldn't be looked up"
-		}
-		return notInDefault + " and pull requests couldn't be looked up"
-	default:
-		if c.untracked {
-			return "no merged pull request matches it"
-		}
-		return notInDefault + " and no merged pull request matches it"
 	}
+	reason := "no merged pull request matches it"
+	if m.outcome == prLookupFailed {
+		reason = "pull requests couldn't be looked up"
+	}
+	if c.untracked {
+		return reason
+	}
+	return fmt.Sprintf("%s not in '%s' and %s", pluralize(c.ahead, "commit is", "commits are"), defaultBranch, reason)
 }
 
 // ghTimeout bounds each gh call so a stalled network request ends as a failed

@@ -157,7 +157,7 @@ func (s *syncer) processBranch(b localBranch) error {
 			printVerboseNote(cfg, "'%s' has no upstream config; matching by name against %s/%s", branch, s.remote.Name, branch)
 		}
 	} else if s.branchToRemote[branch] == "" {
-		if !fetchesBranch(s.remoteRefspecs, s.remote.Name, branch) {
+		if !fetchesBranch(s.remoteRefspecs, branch, sameName) {
 			// The remote may well have it: its absence here proves nothing.
 			printVerboseNote(cfg, "'%s' has no upstream config and %s's fetch refspecs don't cover it; skipping", branch, s.remote.Name)
 			return nil
@@ -222,19 +222,29 @@ func (s *syncer) processBranch(b localBranch) error {
 		printWarning(cfg, "couldn't compare '%s' against '%s': %s", branch, s.fullDefaultBranch, err.Error())
 		return err
 	}
-	if untracked && ahead == 0 {
-		// A branch just created from the default branch, or from the head
-		// of an old pull request that reused its name, looks the same.
-		printVerboseNote(cfg, "'%s' has no upstream config and no commits that are not in '%s'; skipping", branch, s.defaultBranch)
-		return nil
+	if ahead == 0 {
+		if untracked {
+			// A branch just created from the default branch, or from the
+			// head of an old pull request that reused its name, looks the same.
+			printVerboseNote(cfg, "'%s' has no upstream config and no commits that are not in '%s'; skipping", branch, s.defaultBranch)
+			return nil
+		}
+		return s.deleteBranch(b, "")
 	}
-	if ahead != 0 {
-		// A merged pull request can account for commits rewritten by a
-		// squash, rebase, or force-push.
-		s.candidates = append(s.candidates, squashCandidate{branch: b, ahead: ahead, untracked: untracked})
-		return nil
+	// A merged pull request can account for commits rewritten by a squash,
+	// rebase, or force-push. It is looked up by the name of the branch on the
+	// remote: for a gone branch, the one in branch.<name>.merge, which may
+	// differ from the local name.
+	head := branch
+	if !untracked {
+		var err error
+		if head, err = upstreamBranchName(branch); err != nil {
+			printVerboseNote(cfg, "couldn't look up a merged pull request for '%s': %s", branch, err)
+			head = ""
+		}
 	}
-	return s.deleteBranch(b, "")
+	s.candidates = append(s.candidates, squashCandidate{branch: b, head: head, ahead: ahead, untracked: untracked})
+	return nil
 }
 
 // deleteMergedCandidates deletes each of s.candidates that a merged pull
@@ -251,13 +261,13 @@ func (s *syncer) deleteMergedCandidates() bool {
 	matches := lookupMergedPRs(cfg, s.remote, s.defaultBranch, s.fullDefaultBranch, s.candidates)
 	for _, c := range s.candidates {
 		m := matches[c.branch.name]
-		if m.outcome != prMerged && c.untracked {
-			// Most untracked branches were never pushed: keep them quietly.
-			printVerboseNote(cfg, "'%s' has no upstream and no same-named branch on %s, and %s; skipping", c.branch.name, s.remote.Name, keptReason(c, m, s.defaultBranch))
-			continue
-		}
 		if m.outcome != prMerged {
-			printWarning(cfg, "'%s' was deleted on %s, but %s; not deleted", c.branch.name, s.branchToRemote[c.branch.name], keptReason(c, m, s.defaultBranch))
+			if c.untracked {
+				// Most untracked branches were never pushed: keep them quietly.
+				printVerboseNote(cfg, "'%s' has no upstream and no same-named branch on %s, and %s; skipping", c.branch.name, s.remote.Name, keptReason(c, m, s.defaultBranch))
+			} else {
+				printWarning(cfg, "'%s' was deleted on %s, but %s; not deleted", c.branch.name, s.branchToRemote[c.branch.name], keptReason(c, m, s.defaultBranch))
+			}
 			continue
 		}
 		if err := s.deleteBranch(c.branch, fmt.Sprintf(", merged via #%d", m.number)); err != nil {
@@ -359,11 +369,13 @@ func checkoutDefaultBranchArgs(remoteName, defaultBranch string) []string {
 }
 
 // squashCandidate is a gone or untracked branch (see processBranch) whose
-// commits are not in the default branch. It is deleted only if a merged pull request accounts
-// for its commits (see matchMergedPR). An untracked branch is looked up by
-// its own name.
+// commits are not in the default branch. It is deleted only if a merged pull
+// request from head accounts for its commits (see matchMergedPR).
 type squashCandidate struct {
-	branch    localBranch
+	branch localBranch
+	// head is the name of the branch on the remote, "" when it couldn't be
+	// read (the lookup then counts as failed).
+	head      string
 	ahead     int // commits that are not in the default branch
 	untracked bool
 }

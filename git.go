@@ -44,30 +44,31 @@ func checkRemoteName(name string) error {
 	return nil
 }
 
-// fetchRefspecs returns remote.<name>.fetch, the refspecs that `git fetch
-// <name>` uses. A remote with none is not an error.
-func fetchRefspecs(name string) ([]string, error) {
-	output, err := gitOutput("config", "--get-all", "remote."+name+".fetch")
-	if err != nil {
-		if isExitCode(err, 1) {
-			return nil, nil
-		}
+// gitConfigAll returns every value of key in git config, each trimmed, with
+// empty ones left out. A key with no value is not an error.
+func gitConfigAll(key string) ([]string, error) {
+	output, err := gitOutput("config", "--get-all", key)
+	if err != nil && !isExitCode(err, 1) {
 		return nil, err
 	}
-	return strings.Split(strings.TrimSpace(string(output)), "\n"), nil
+	var values []string
+	for line := range strings.SplitSeq(string(output), "\n") {
+		if v := strings.TrimSpace(line); v != "" {
+			values = append(values, v)
+		}
+	}
+	return values, nil
 }
 
-// fetchesBranch reports whether refspecs fetch refs/heads/<branch> of remote
-// into refs/remotes/<remote>/<branch>. Only then does a missing
+// fetchesBranch reports whether refspecs, a remote's fetch refspecs, fetch
+// its refs/heads/<branch> into trackingRef. Only then does a missing
 // remote-tracking ref after `git fetch --prune` mean that the remote has no
 // such branch: a single-branch clone, for one, fetches only its branch. A
 // negative refspec (^) that matches the branch excludes it.
-func fetchesBranch(refspecs []string, remote, branch string) bool {
+func fetchesBranch(refspecs []string, branch, trackingRef string) bool {
 	src := "refs/heads/" + branch
-	want := "refs/remotes/" + remote + "/" + branch
 	fetched := false
 	for _, spec := range refspecs {
-		spec = strings.TrimSpace(spec)
 		if negative, ok := strings.CutPrefix(spec, "^"); ok {
 			if _, matched := matchRefspecSide(negative, src); matched {
 				return false
@@ -78,7 +79,7 @@ func fetchesBranch(refspecs []string, remote, branch string) bool {
 		if !ok {
 			continue
 		}
-		if star, matched := matchRefspecSide(from, src); matched && strings.Replace(to, "*", star, 1) == want {
+		if star, matched := matchRefspecSide(from, src); matched && strings.Replace(to, "*", star, 1) == trackingRef {
 			fetched = true
 		}
 	}

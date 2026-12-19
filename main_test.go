@@ -1547,7 +1547,7 @@ func TestNoColorSet(t *testing.T) {
 }
 
 // TestLookupMergedPRsSkipsEmptyRequest checks that no request is made when no
-// candidate's upstream name can be read.
+// candidate has a head (its upstream name couldn't be read).
 func TestLookupMergedPRsSkipsEmptyRequest(t *testing.T) {
 	t.Chdir(setupTestRepo(t))
 	var calls []prLookup
@@ -2396,11 +2396,11 @@ func TestRunDeletesMergedBranchWithoutUpstream(t *testing.T) {
 	for _, checkedOut := range []bool{false, true} {
 		t.Run(fmt.Sprintf("checkedOut=%v", checkedOut), func(t *testing.T) {
 			f := newSyncFixture(t)
-			f.localGit("checkout", "--quiet", "-b", "feature-b")
-			f.commit(f.local, "b-1")
-			f.localGit("push", "--quiet", "origin", "feature-b")
-			if !checkedOut {
-				f.localGit("checkout", "--quiet", "main")
+			f.pushUpstreamBranch("feature-b", "b-1")
+			f.localGit("fetch", "--quiet", "origin")
+			f.localGit("branch", "--no-track", "feature-b", "origin/feature-b")
+			if checkedOut {
+				f.localGit("checkout", "--quiet", "feature-b")
 			}
 			tip := f.sha(f.local, "feature-b")
 			f.squashMergeAndDelete("feature-b")
@@ -2556,8 +2556,8 @@ func TestFetchesBranch(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			if got := fetchesBranch(tt.refspecs, "origin", tt.branch); got != tt.want {
-				t.Errorf("fetchesBranch(%q, origin, %q) = %v, want %v", tt.refspecs, tt.branch, got, tt.want)
+			if got := fetchesBranch(tt.refspecs, tt.branch, "refs/remotes/origin/"+tt.branch); got != tt.want {
+				t.Errorf("fetchesBranch(%q, %q) = %v, want %v", tt.refspecs, tt.branch, got, tt.want)
 			}
 		})
 	}
