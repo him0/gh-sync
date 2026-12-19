@@ -46,6 +46,7 @@ Run `gh sync` anywhere inside a git repository.
 | Ahead or diverged | Keeps it, with a warning |
 | Upstream deleted, and [merged](#merged-branches) | Deletes it |
 | Upstream deleted, but not merged | Keeps it, with a warning |
+| No upstream, deleted on the remote, and [merged](#merged-branches) (e.g. pushed by `gh stack push`) | Deletes it |
 | Up to date, or no counterpart on the remote | Nothing |
 
 ### Merged branches
@@ -56,12 +57,14 @@ A branch whose upstream was deleted counts as merged when any of these condition
 - Its tip is the head, or one of the last 100 commits, of a merged pull request. This covers squash and rebase merges, a branch left behind its pull request by GitHub's "Update branch", and a stacked pull request merged into the one below it once that one is merged too.
 - Its linear history was rebased, even onto a default branch that changed since. The PR head must be in the default branch, and each local-only commit must match, in order, a merged commit with the same change, author and message. For a stacked PR, the lower PR must also land via a merge commit.
 
+A branch with no upstream and no same-named branch on the main remote counts as merged only by the last two conditions, with pull requests looked up by its name. It must also have commits that are not in the default branch, and the main remote's fetch refspecs must cover its name. Otherwise it is kept quietly, since most such branches were never pushed.
+
 Pull requests are looked up with `gh api graphql`, only for github.com, `*.ghe.com`, `GH_HOST` and hosts logged in to with `gh auth login`. If the lookup fails, the branches that depend on it are kept.
 
 ### Safety
 
 - gh-sync never merges, rebases, force-updates or pushes. It keeps a branch if it cannot account for all its commits.
-- Only a branch whose upstream git pruned (`[gone]`) can be deleted; a branch that never had an upstream never is.
+- Only a branch whose upstream git pruned (`[gone]`), or a branch with no upstream whose own commits a merged pull request accounts for, can be deleted. A branch with no upstream and no commits of its own is never deleted.
 - If the branch to delete is checked out, gh-sync first switches to the default branch.
 - A branch checked out in [another worktree](#other-worktrees) is never updated, and is deleted only with `--remove-worktrees`.
 - Only **local** branches are updated. To update a fork synced against `upstream`, push (e.g. `git push origin main`).

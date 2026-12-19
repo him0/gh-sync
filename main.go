@@ -176,6 +176,12 @@ func run(args []string, findMergedPRs mergedPRFinder) error {
 		return err
 	}
 
+	refspecs, err := gitConfigAll("remote." + remote.Name + ".fetch")
+	if err != nil {
+		printError(cfg.stderrColors, "Failed to read the fetch refspecs of %s: %s", remote.Name, err.Error())
+		return err
+	}
+
 	refs, err := readRefs(slices.Sorted(maps.Keys(fetched)))
 	if err != nil {
 		printError(cfg.stderrColors, "Failed to get local branches: %s", err.Error())
@@ -189,6 +195,7 @@ func run(args []string, findMergedPRs mergedPRFinder) error {
 		fullDefaultBranch: fmt.Sprintf("refs/remotes/%s/%s", remote.Name, defaultBranch),
 		fetched:           fetched,
 		branchToRemote:    branchToRemote,
+		remoteRefspecs:    refspecs,
 		remoteRefs:        refs.remoteRefs,
 		currentBranch:     currentBranch,
 	}
@@ -265,15 +272,9 @@ func (l *stringList) Set(v string) error {
 // path.Match cannot parse is an error, so a typo doesn't silently match
 // nothing.
 func getExcludePatterns(flags []string) ([]string, error) {
-	var patterns []string
-	output, err := gitOutput("config", "--get-all", "gh-sync.exclude")
-	if err != nil && !isExitCode(err, 1) {
+	patterns, err := gitConfigAll("gh-sync.exclude")
+	if err != nil {
 		return nil, fmt.Errorf("couldn't read gh-sync.exclude: %w", err)
-	}
-	for line := range strings.SplitSeq(string(output), "\n") {
-		if p := strings.TrimSpace(line); p != "" {
-			patterns = append(patterns, p)
-		}
 	}
 	patterns = append(patterns, flags...)
 	for _, p := range patterns {

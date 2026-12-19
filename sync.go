@@ -67,6 +67,8 @@ type syncer struct {
 	fetched map[string]bool
 	// branchToRemote maps a local branch to the remote it tracks.
 	branchToRemote map[string]string
+	// remoteRefspecs are the fetch refspecs of remote.
+	remoteRefspecs []string
 	// remoteRefs are the remote-tracking refs of the fetched remotes.
 	remoteRefs map[string]bool
 	// currentBranch is the branch checked out in the current worktree, ""
@@ -97,7 +99,10 @@ func (r *syncReport) upToDate() bool {
 // messages are printed inline.
 //
 // A gone branch whose commits are not in the default branch is appended to
-// s.candidates instead; run() decides on those after a pull request lookup.
+// s.candidates instead, and so is an untracked one: a branch with no upstream
+// config and commits that are not in the default branch, which the main
+// remote's refspecs would fetch but has no same-named branch. run() decides
+// on those after a pull request lookup.
 func (s *syncer) processBranch(b localBranch) error {
 	cfg := s.runConfig
 	branch := b.name
@@ -105,6 +110,10 @@ func (s *syncer) processBranch(b localBranch) error {
 	sameName := fmt.Sprintf("refs/remotes/%s/%s", s.remote.Name, branch)
 	remoteBranch := ""
 	gone := false
+	// untracked: no upstream config and no same-named branch on the main
+	// remote. The branch was never pushed, or was pushed without -u (as
+	// `gh stack push` does) and deleted on the remote after it merged.
+	untracked := false
 	// ahead and behind are known from for-each-ref when comparing against the
 	// upstream; a branch matched by name is compared with rev-list below.
 	counted := false
@@ -147,6 +156,13 @@ func (s *syncer) processBranch(b localBranch) error {
 			// name are being treated as related.
 			printVerboseNote(cfg, "'%s' has no upstream config; matching by name against %s/%s", branch, s.remote.Name, branch)
 		}
+	} else if s.branchToRemote[branch] == "" {
+		if !fetchesBranch(s.remoteRefspecs, branch, sameName) {
+			// The remote may well have it: its absence here proves nothing.
+			printVerboseNote(cfg, "'%s' has no upstream config and %s's fetch refspecs don't cover it; skipping", branch, s.remote.Name)
+			return nil
+		}
+		untracked = true
 	}
 
 	if remoteBranch != "" {
@@ -197,7 +213,7 @@ func (s *syncer) processBranch(b localBranch) error {
 		return nil
 	}
 
-	if !gone {
+	if !gone && !untracked {
 		return nil
 	}
 
@@ -206,19 +222,36 @@ func (s *syncer) processBranch(b localBranch) error {
 		printWarning(cfg, "couldn't compare '%s' against '%s': %s", branch, s.fullDefaultBranch, err.Error())
 		return err
 	}
-	if ahead != 0 {
-		// A merged pull request can account for commits rewritten by a
-		// squash, rebase, or force-push.
-		s.candidates = append(s.candidates, squashCandidate{branch: b, ahead: ahead})
-		return nil
+	if ahead == 0 {
+		if untracked {
+			// A branch just created from the default branch, or from the
+			// head of an old pull request that reused its name, looks the same.
+			printVerboseNote(cfg, "'%s' has no upstream config and no commits that are not in '%s'; skipping", branch, s.defaultBranch)
+			return nil
+		}
+		return s.deleteBranch(b, "")
 	}
-	return s.deleteBranch(b, "")
+	// A merged pull request can account for commits rewritten by a squash,
+	// rebase, or force-push. It is looked up by the name of the branch on the
+	// remote: for a gone branch, the one in branch.<name>.merge, which may
+	// differ from the local name.
+	head := branch
+	if !untracked {
+		var err error
+		if head, err = upstreamBranchName(branch); err != nil {
+			printVerboseNote(cfg, "couldn't look up a merged pull request for '%s': %s", branch, err)
+			head = ""
+		}
+	}
+	s.candidates = append(s.candidates, squashCandidate{branch: b, head: head, ahead: ahead, untracked: untracked})
+	return nil
 }
 
 // deleteMergedCandidates deletes each of s.candidates that a merged pull
-// request accounts for, and warns about the rest. Gone branches are looked
-// up together, so the number of gh requests doesn't grow with them. It
-// reports false when a deletion failed.
+// request accounts for, and warns about the rest of the gone branches. The
+// untracked ones are kept with a --verbose note only, since most of them were
+// never pushed. Candidates are looked up together, so the number of gh
+// requests doesn't grow with them. It reports false when a deletion failed.
 func (s *syncer) deleteMergedCandidates() bool {
 	if len(s.candidates) == 0 {
 		return true
@@ -229,7 +262,12 @@ func (s *syncer) deleteMergedCandidates() bool {
 	for _, c := range s.candidates {
 		m := matches[c.branch.name]
 		if m.outcome != prMerged {
-			printWarning(cfg, "'%s' was deleted on %s, but %s; not deleted", c.branch.name, s.branchToRemote[c.branch.name], keptReason(c, m, s.defaultBranch))
+			if c.untracked {
+				// Most untracked branches were never pushed: keep them quietly.
+				printVerboseNote(cfg, "'%s' has no upstream and no same-named branch on %s, and %s; skipping", c.branch.name, s.remote.Name, keptReason(c, m, s.defaultBranch))
+			} else {
+				printWarning(cfg, "'%s' was deleted on %s, but %s; not deleted", c.branch.name, s.branchToRemote[c.branch.name], keptReason(c, m, s.defaultBranch))
+			}
 			continue
 		}
 		if err := s.deleteBranch(c.branch, fmt.Sprintf(", merged via #%d", m.number)); err != nil {
@@ -330,10 +368,14 @@ func checkoutDefaultBranchArgs(remoteName, defaultBranch string) []string {
 	return []string{"checkout", "--quiet", "-b", defaultBranch, "--track", "refs/remotes/" + remoteName + "/" + defaultBranch}
 }
 
-// squashCandidate is a gone branch whose commits are not in the default
-// branch. It is deleted only if a merged pull request accounts for its
-// commits (see matchMergedPR).
+// squashCandidate is a gone or untracked branch (see processBranch) whose
+// commits are not in the default branch. It is deleted only if a merged pull
+// request from head accounts for its commits (see matchMergedPR).
 type squashCandidate struct {
 	branch localBranch
-	ahead  int // commits that are not in the default branch
+	// head is the name of the branch on the remote, "" when it couldn't be
+	// read (the lookup then counts as failed).
+	head      string
+	ahead     int // commits that are not in the default branch
+	untracked bool
 }
