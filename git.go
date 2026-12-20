@@ -44,6 +44,61 @@ func checkRemoteName(name string) error {
 	return nil
 }
 
+// gitConfigAll returns every value of key in git config, each trimmed, with
+// empty ones left out. A key with no value is not an error.
+func gitConfigAll(key string) ([]string, error) {
+	output, err := gitOutput("config", "--get-all", key)
+	if err != nil && !isExitCode(err, 1) {
+		return nil, err
+	}
+	var values []string
+	for line := range strings.SplitSeq(string(output), "\n") {
+		if v := strings.TrimSpace(line); v != "" {
+			values = append(values, v)
+		}
+	}
+	return values, nil
+}
+
+// fetchesBranch reports whether refspecs, a remote's fetch refspecs, fetch
+// its refs/heads/<branch> into trackingRef. Only then does a missing
+// remote-tracking ref after `git fetch --prune` mean that the remote has no
+// such branch: a single-branch clone, for one, fetches only its branch. A
+// negative refspec (^) that matches the branch excludes it.
+func fetchesBranch(refspecs []string, branch, trackingRef string) bool {
+	src := "refs/heads/" + branch
+	fetched := false
+	for _, spec := range refspecs {
+		if negative, ok := strings.CutPrefix(spec, "^"); ok {
+			if _, matched := matchRefspecSide(negative, src); matched {
+				return false
+			}
+			continue
+		}
+		from, to, ok := strings.Cut(strings.TrimPrefix(spec, "+"), ":")
+		if !ok {
+			continue
+		}
+		if star, matched := matchRefspecSide(from, src); matched && strings.Replace(to, "*", star, 1) == trackingRef {
+			fetched = true
+		}
+	}
+	return fetched
+}
+
+// matchRefspecSide matches ref against one side of a refspec, which has at
+// most one *, and returns what the * stands for.
+func matchRefspecSide(pattern, ref string) (string, bool) {
+	before, after, glob := strings.Cut(pattern, "*")
+	if !glob {
+		return "", pattern == ref
+	}
+	if len(ref) < len(before)+len(after) || !strings.HasPrefix(ref, before) || !strings.HasSuffix(ref, after) {
+		return "", false
+	}
+	return ref[len(before) : len(ref)-len(after)], true
+}
+
 // trackedRemotes returns, sorted, the remotes other than main that some
 // local branch tracks. Values of branch.<name>.remote that are not a
 // configured remote (such as "." for a local upstream) are left out.
