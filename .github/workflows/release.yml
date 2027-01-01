@@ -4,6 +4,13 @@ on:
   push:
     tags:
       - 'v*'
+  # For environments that can't push tags, such as Claude Code cloud sessions.
+  workflow_dispatch:
+    inputs:
+      version:
+        description: Version to tag and release from main (e.g. v1.0.0)
+        required: true
+        type: string
 
 permissions:
   contents: write
@@ -15,11 +22,39 @@ jobs:
     steps:
       - uses: actions/checkout@v7.0.1
 
+      # Release tags can't be moved or deleted, so check everything, including
+      # that the code compiles, before creating one. An existing tag on the same
+      # commit is accepted so that a failed run can be re-run. A tag created with
+      # GITHUB_TOKEN doesn't trigger the push event, so this runs only once.
+      - name: Create tag
+        if: github.event_name == 'workflow_dispatch'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ inputs.version }}
+        run: |
+          if [ "$GITHUB_REF" != refs/heads/main ]; then
+            echo "::error::Run this workflow on main, not $GITHUB_REF."
+            exit 1
+          fi
+          if ! [[ "$VERSION" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+            echo "::error::The version must look like v1.0.0 or v1.0.0-rc.1."
+            exit 1
+          fi
+          existing="$(git ls-remote origin "refs/tags/$VERSION" | cut -f1)"
+          if [ -z "$existing" ]; then
+            go build -o /dev/null .
+            gh api "repos/$GITHUB_REPOSITORY/git/refs" -f ref="refs/tags/$VERSION" -f sha="$GITHUB_SHA"
+          elif [ "$existing" != "$GITHUB_SHA" ]; then
+            echo "::error::$VERSION already exists on another commit ($existing)."
+            exit 1
+          fi
+
       # Builds for the action's default platforms, names assets <os>-<arch>[.exe],
       # generates release notes and publishes tags containing '-' as prereleases.
       - uses: cli/gh-extension-precompile@v2.2.0
         with:
           go_version_file: go.mod
+          release_tag: ${{ inputs.version || github.ref_name }}
           # Passed to `go build` as a single argument after the action's own
           # -ldflags="-s -w"; the last -ldflags wins, so -s -w is repeated here.
-          go_build_options: -ldflags=-s -w -X main.version=${{ github.ref_name }}
+          go_build_options: -ldflags=-s -w -X main.version=${{ inputs.version || github.ref_name }}
