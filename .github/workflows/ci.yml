@@ -48,13 +48,14 @@ jobs:
           go-version-file: go.mod
 
       # Outside the checkout, because the git sources contain Go files that
-      # ./... would match.
+      # ./... would match. This git doesn't compile as C23, the default of
+      # recent GCC versions.
       - name: Build git
         run: |
           git clone --quiet --depth 1 --branch "v$GIT_VERSION" https://github.com/git/git "$RUNNER_TEMP/git-src"
           make -s -C "$RUNNER_TEMP/git-src" -j"$(nproc)" prefix="$RUNNER_TEMP/git" \
             NO_CURL=1 NO_EXPAT=1 NO_GETTEXT=1 NO_OPENSSL=1 NO_PERL=1 NO_PYTHON=1 NO_TCLTK=1 \
-            CFLAGS="-O2 -w" install
+            CFLAGS="-O2 -w -std=gnu17" install
 
       - name: go test
         run: |
