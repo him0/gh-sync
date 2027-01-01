@@ -188,6 +188,17 @@ func run(args []string, findMergedPRs mergedPRFinder) error {
 		return err
 	}
 
+	var branches []localBranch
+	for _, branch := range refs.branches {
+		if pattern, ok := matchExclude(excludes, branch.name); ok {
+			printVerboseNote(cfg, "skipping '%s' (excluded by '%s')", branch.name, pattern)
+			continue
+		}
+		if !failed[branchToRemote[branch.name]] {
+			branches = append(branches, branch)
+		}
+	}
+
 	s := &syncer{
 		runConfig:         cfg,
 		remote:            remote,
@@ -198,15 +209,9 @@ func run(args []string, findMergedPRs mergedPRFinder) error {
 		remoteRefspecs:    refspecs,
 		remoteRefs:        refs.remoteRefs,
 		currentBranch:     currentBranch,
+		branches:          branches,
 	}
-	for _, branch := range refs.branches {
-		if pattern, ok := matchExclude(excludes, branch.name); ok {
-			printVerboseNote(cfg, "skipping '%s' (excluded by '%s')", branch.name, pattern)
-			continue
-		}
-		if failed[branchToRemote[branch.name]] {
-			continue
-		}
+	for _, branch := range branches {
 		if perr := s.processBranch(branch); perr != nil {
 			hadFailure = true
 		}

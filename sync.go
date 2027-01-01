@@ -74,6 +74,11 @@ type syncer struct {
 	// currentBranch is the branch checked out in the current worktree, ""
 	// when HEAD is detached. deleteBranch changes it when it switches.
 	currentBranch string
+	// branches are the local branches to process.
+	branches []localBranch
+	// aheadOfDefault caches countAhead against the default branch. It is nil
+	// until aheadOfDefaultBranch first needs it.
+	aheadOfDefault map[string]int
 	// candidates are the gone branches processBranch left for a pull
 	// request lookup.
 	candidates []squashCandidate
@@ -217,7 +222,7 @@ func (s *syncer) processBranch(b localBranch) error {
 		return nil
 	}
 
-	ahead, _, err := getCommitDifference(fullBranch, s.fullDefaultBranch)
+	ahead, err := s.aheadOfDefaultBranch(branch)
 	if err != nil {
 		printWarning(cfg, "couldn't compare '%s' against '%s': %s", branch, s.fullDefaultBranch, err.Error())
 		return err
@@ -245,6 +250,33 @@ func (s *syncer) processBranch(b localBranch) error {
 	}
 	s.candidates = append(s.candidates, squashCandidate{branch: b, head: head, ahead: ahead, untracked: untracked})
 	return nil
+}
+
+// aheadOfDefaultBranch returns the number of commits of branch that are not in
+// the default branch. The first call counts them for every branch that may
+// need it, so the number of git calls doesn't grow with the branches. A branch
+// without a count, as with git older than 2.41, is compared on its own.
+func (s *syncer) aheadOfDefaultBranch(branch string) (int, error) {
+	if s.aheadOfDefault == nil {
+		var names []string
+		for _, b := range s.branches {
+			if b.upstream == "" || b.gone {
+				names = append(names, b.name)
+			}
+		}
+		counts, err := countAhead(s.fullDefaultBranch, names)
+		if err != nil {
+			// Not reported: if the cause is not an old git, the comparison
+			// below fails too and says why.
+			counts = map[string]int{}
+		}
+		s.aheadOfDefault = counts
+	}
+	if ahead, ok := s.aheadOfDefault[branch]; ok {
+		return ahead, nil
+	}
+	ahead, _, err := getCommitDifference("refs/heads/"+branch, s.fullDefaultBranch)
+	return ahead, err
 }
 
 // deleteMergedCandidates deletes each of s.candidates that a merged pull

@@ -477,6 +477,40 @@ func getCommitDifference(branch1, branch2 string) (ahead, behind int, err error)
 	return ahead, behind, nil
 }
 
+// countAhead returns, for each of branches, the number of its commits that are
+// not in the full ref base, with a single for-each-ref instead of a rev-list
+// per branch. A branch that no longer exists is left out.
+//
+// It needs git 2.41 or later, for both %(ahead-behind:) and --stdin, and fails
+// on an older one. The names go through stdin because many of them could
+// exceed the command line limit, which is low on Windows.
+func countAhead(base string, branches []string) (map[string]int, error) {
+	var stdin strings.Builder
+	for _, b := range branches {
+		stdin.WriteString("refs/heads/" + b + "\n")
+	}
+	cmd := exec.Command("git", "for-each-ref", "--format=%(refname)%00%(ahead-behind:"+base+")", "--stdin")
+	cmd.Stdin = strings.NewReader(stdin.String())
+	output, err := commandOutput(cmd)
+	if err != nil {
+		return nil, err
+	}
+	counts := make(map[string]int, len(branches))
+	for line := range strings.Lines(string(output)) {
+		refname, count, _ := strings.Cut(strings.TrimRight(line, "\r\n"), "\x00")
+		// The count must parse in full: a ")" in base ends the atom early,
+		// which could compare against another ref and leaves the rest of base
+		// after the numbers.
+		ahead, behind, _ := strings.Cut(count, " ")
+		n, err := strconv.Atoi(ahead)
+		if _, behindErr := strconv.Atoi(behind); err != nil || behindErr != nil {
+			return nil, fmt.Errorf("unexpected for-each-ref output: %q", line)
+		}
+		counts[strings.TrimPrefix(refname, "refs/heads/")] = n
+	}
+	return counts, nil
+}
+
 // shortSHA renders a SHA prefix safely, returning "unknown" when sha is empty
 // and never slicing past the available length.
 func shortSHA(sha string) string {
