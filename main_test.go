@@ -499,12 +499,14 @@ func TestReadRefs(t *testing.T) {
 // their own, and that a base whose name ends the format atom early is an
 // error instead of a comparison against another ref.
 func TestCountAhead(t *testing.T) {
+	if !gitCountsAhead(t) {
+		t.Skip("needs git 2.41 or later")
+	}
 	f := newSyncFixture(t)
 	f.localGit("branch", "--no-track", "merged", "main")
 	f.localGit("checkout", "--quiet", "-b", "topic/a")
 	f.commit(f.local, "a-1")
 	f.commit(f.local, "a-2")
-	f.localGit("update-ref", "refs/remotes/origin/main)x", "topic/a")
 
 	got, err := countAhead("refs/remotes/origin/main", []string{"merged", "topic/a", "missing"})
 	if err != nil {
@@ -513,9 +515,30 @@ func TestCountAhead(t *testing.T) {
 	if want := map[string]int{"merged": 0, "topic/a": 2}; !maps.Equal(got, want) {
 		t.Errorf("countAhead() = %v, want %v", got, want)
 	}
-	if got, err := countAhead("refs/remotes/origin/main)x", []string{"topic/a"}); err == nil {
-		t.Errorf("countAhead() with ')' in base = %v, want an error", got)
+
+	// topic/a is not in these bases but is in origin/topic, which the atom
+	// would name if it ended at the ")". The second base still prints two
+	// numbers then, since its other atoms take up the rest of the format.
+	f.localGit("update-ref", "refs/remotes/origin/topic", "topic/a")
+	for _, base := range []string{
+		"refs/remotes/origin/topic)x",
+		"refs/remotes/origin/topic)%(if)%(then)x%(else)%(end",
+	} {
+		f.localGit("update-ref", base, "main")
+		if got, err := countAhead(base, []string{"topic/a"}); err == nil {
+			t.Errorf("countAhead(%q) = %v, want an error", base, got)
+		}
 	}
+}
+
+// gitCountsAhead reports whether the installed git is new enough for
+// countAhead (2.41).
+func gitCountsAhead(t *testing.T) bool {
+	t.Helper()
+	cmd := exec.Command("git", "for-each-ref", "--format=%(ahead-behind:HEAD)", "--stdin")
+	cmd.Dir = setupTestRepo(t)
+	cmd.Stdin = strings.NewReader("refs/heads/main\n")
+	return cmd.Run() == nil
 }
 
 // TestRunComparesWithDefaultBranch checks that gone and untracked branches are
@@ -529,6 +552,7 @@ func TestRunComparesWithDefaultBranch(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	batches := gitCountsAhead(t)
 	for _, oldGit := range []bool{false, true} {
 		t.Run(fmt.Sprintf("oldGit=%v", oldGit), func(t *testing.T) {
 			f := newSyncFixture(t)
@@ -571,7 +595,7 @@ func TestRunComparesWithDefaultBranch(t *testing.T) {
 				t.Errorf("git for-each-ref with ahead-behind ran %d times, want 1:\n%s", got, calls)
 			}
 			want := 0
-			if oldGit {
+			if oldGit || !batches {
 				want = 4
 			}
 			if got := strings.Count(string(calls), "rev-list --left-right"); got != want {

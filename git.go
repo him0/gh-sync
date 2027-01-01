@@ -485,6 +485,11 @@ func getCommitDifference(branch1, branch2 string) (ahead, behind int, err error)
 // on an older one. The names go through stdin because many of them could
 // exceed the command line limit, which is low on Windows.
 func countAhead(base string, branches []string) (map[string]int, error) {
+	// A ")" would end the format atom early: git would then compare against
+	// another ref, and the rest of base could hold atoms that hide it.
+	if strings.Contains(base, ")") {
+		return nil, fmt.Errorf("can't use '%s' in a for-each-ref format", base)
+	}
 	var stdin strings.Builder
 	for _, b := range branches {
 		stdin.WriteString("refs/heads/" + b + "\n")
@@ -498,9 +503,6 @@ func countAhead(base string, branches []string) (map[string]int, error) {
 	counts := make(map[string]int, len(branches))
 	for line := range strings.Lines(string(output)) {
 		refname, count, _ := strings.Cut(strings.TrimRight(line, "\r\n"), "\x00")
-		// The count must parse in full: a ")" in base ends the atom early,
-		// which could compare against another ref and leaves the rest of base
-		// after the numbers.
 		ahead, behind, _ := strings.Cut(count, " ")
 		n, err := strconv.Atoi(ahead)
 		if _, behindErr := strconv.Atoi(behind); err != nil || behindErr != nil {
