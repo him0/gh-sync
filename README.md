@@ -26,7 +26,7 @@ warning: 'wip/experiment' has 2 commits not in 'origin/wip/experiment'; not upda
 gh extension install him0/gh-sync
 ```
 
-It needs [GitHub CLI](https://cli.github.com/) 2.0 or later and Git 2.23 or later. Precompiled binaries are published for macOS, Linux, Windows and FreeBSD, so Go is not required.
+It needs [GitHub CLI](https://cli.github.com/) 2.0 or later and Git 2.23 or later; Git 2.41 or later is faster when many branches have no upstream or were deleted on the remote. Precompiled binaries are published for macOS, Linux, Windows and FreeBSD, so Go is not required.
 
 Upgrade with `gh extension upgrade sync`, or install a specific version with `gh extension install him0/gh-sync --pin v0.5.0`.
 

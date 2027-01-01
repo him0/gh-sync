@@ -543,7 +543,7 @@ func gitCountsAhead(t *testing.T) bool {
 
 // TestRunComparesWithDefaultBranch checks that gone and untracked branches are
 // compared with the default branch in one git call, and one by one, with the
-// same result, when git is too old for that.
+// same result and a single note under --verbose, when git is too old for that.
 func TestRunComparesWithDefaultBranch(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("wraps git in a shell script")
@@ -564,12 +564,12 @@ func TestRunComparesWithDefaultBranch(t *testing.T) {
 			f.deleteRemoteBranch("unmerged")
 			f.localGit("branch", "--no-track", "untracked", "main")
 
-			// The wrapper logs each call, and as an old git rejects the format.
+			// The wrapper logs each call, and as an old git rejects --stdin.
 			bin := t.TempDir()
 			log := filepath.Join(bin, "log")
 			reject := ""
 			if oldGit {
-				reject = `case "$*" in *ahead-behind:*) echo "fatal: unknown field name: ahead-behind" >&2; exit 128;; esac` + "\n"
+				reject = `case "$*" in *ahead-behind:*) echo "error: unknown option 'stdin'" >&2; exit 129;; esac` + "\n"
 			}
 			script := fmt.Sprintf("#!/bin/sh\necho \"$*\" >>'%s'\n%sexec '%s' \"$@\"\n", log, reject, realGit)
 			if err := os.WriteFile(filepath.Join(bin, "git"), []byte(script), 0o755); err != nil {
@@ -577,7 +577,13 @@ func TestRunComparesWithDefaultBranch(t *testing.T) {
 			}
 			t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
 
-			res := f.sync("--verbose")
+			res := f.sync("--dry-run")
+			assertNotContains(t, "stderr without --verbose", res.stderr, "git 2.41")
+			if err := os.Remove(log); err != nil {
+				t.Fatal(err)
+			}
+
+			res = f.sync("--verbose")
 			if res.err != nil {
 				t.Fatalf("run() error: %v", res.err)
 			}
@@ -585,7 +591,13 @@ func TestRunComparesWithDefaultBranch(t *testing.T) {
 			assertContains(t, "stdout", res.stdout, "Deleted branch merged-b ")
 			assertContains(t, "stderr", res.stderr, "warning: 'unmerged' was deleted on origin, but 2 commits are not in 'main'")
 			assertContains(t, "stderr", res.stderr, "note: 'untracked' has no upstream config and no commits that are not in 'main'; skipping\n")
-			assertNotContains(t, "stderr", res.stderr, "ahead-behind")
+			wantNotes := 0
+			if oldGit || !batches {
+				wantNotes = 1
+			}
+			if got := strings.Count(res.stderr, "note: git 2.41 or later compares branches with 'main' faster\n"); got != wantNotes {
+				t.Errorf("stderr has the old git note %d times, want %d:\n%s", got, wantNotes, res.stderr)
+			}
 
 			calls, err := os.ReadFile(log)
 			if err != nil {

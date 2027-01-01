@@ -26,7 +26,7 @@ warning: 'wip/experiment' has 2 commits not in 'origin/wip/experiment'; not upda
 gh extension install him0/gh-sync
 ```
 
-[GitHub CLI](https://cli.github.com/) 2.0 以降と Git 2.23 以降が必要です。macOS・Linux・Windows・FreeBSD 向けにビルド済みバイナリを配布しているため、Go は不要です。
+[GitHub CLI](https://cli.github.com/) 2.0 以降と Git 2.23 以降が必要です。upstream のないブランチやリモートで削除されたブランチが多いときは、Git 2.41 以降のほうが速くなります。macOS・Linux・Windows・FreeBSD 向けにビルド済みバイナリを配布しているため、Go は不要です。
 
 アップグレードは `gh extension upgrade sync`、バージョンを指定してインストールするには `gh extension install him0/gh-sync --pin v0.5.0` を実行します。
 

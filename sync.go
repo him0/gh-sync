@@ -266,8 +266,12 @@ func (s *syncer) aheadOfDefaultBranch(branch string) (int, error) {
 		}
 		counts, err := countAhead(s.fullDefaultBranch, names)
 		if err != nil {
-			// Not reported: if the cause is not an old git, the comparison
-			// below fails too and says why.
+			// Only an old git is worth a note: after any other failure the
+			// comparison below fails too and says why. git exits with 129 on
+			// an option it doesn't know, here --stdin.
+			if isExitCode(err, 129) {
+				printVerboseNote(s.runConfig, "git 2.41 or later compares branches with '%s' faster", s.defaultBranch)
+			}
 			counts = map[string]int{}
 		}
 		s.aheadOfDefault = counts
