@@ -146,26 +146,26 @@ func run(args []string, findMergedPRs mergedPRFinder) error {
 		return err
 	}
 
-	if err := fetchRemote(cfg, remote.Name, stderrIsTerminal); err != nil {
-		printError(cfg.stderrColors, "Failed to fetch from %s: %s", remote.Name, err.Error())
-		return err
-	}
-
 	// Remotes that local branches track, such as a fork's origin when the
 	// main remote is upstream, are fetched too, so their branches can be
-	// updated and their deleted branches detected. A failure here only
+	// updated and their deleted branches detected. A failure there only
 	// affects the branches tracking that remote: they are skipped.
 	hadFailure := false
-	fetched := map[string]bool{remote.Name: true}
+	fetched := make(map[string]bool)
 	failed := make(map[string]bool)
-	for _, r := range trackedRemotes(remotes, remote.Name, branchToRemote) {
-		if err := fetchRemote(cfg, r, stderrIsTerminal); err != nil {
+	toFetch := append([]string{remote.Name}, trackedRemotes(remotes, remote.Name, branchToRemote)...)
+	for r, err := range fetchRemotes(cfg, toFetch, stderrIsTerminal) {
+		switch {
+		case err == nil:
+			fetched[r] = true
+		case r == remote.Name:
+			printError(cfg.stderrColors, "Failed to fetch from %s: %s", r, err.Error())
+			return err
+		default:
 			printWarning(cfg, "couldn't fetch %s; skipping the branches that track it: %s", r, err.Error())
 			failed[r] = true
 			hadFailure = true
-			continue
 		}
-		fetched[r] = true
 	}
 
 	// Determined after the fetch so a remote that was never fetched has its

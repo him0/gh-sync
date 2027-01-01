@@ -37,7 +37,7 @@ git リポジトリの中で `gh sync` を実行します。
 ### 動作
 
 1. **main remote を決めます。** `--remote` で指定した remote、無ければ `upstream`、`github`、`origin` のうち最初に見つかったもの、どれも無ければ最初の remote を使います。fork に `upstream` を追加している場合は、親リポジトリと同期します。
-2. `git fetch --prune` で **その remote を fetch します。** ローカルブランチが追跡しているほかの remote(fork の `origin` など)も一緒に fetch します。fetch できなかった remote を追跡するブランチは、警告を出してスキップします。
+2. `git fetch --prune` で **その remote を fetch します。** ローカルブランチが追跡しているほかの remote(fork の `origin` など)も一緒に、並列で fetch します。1 つずつ fetch したいときは、git の `fetch.parallel` を `1` に設定してください。fetch できなかった remote を追跡するブランチは、警告を出してスキップします。
 3. [除外](#ブランチの除外)したものを除く **すべてのローカルブランチを** upstream と、upstream が無ければ main remote 上の同名のブランチと比較します。
 
 | ローカルブランチ | gh-sync の動作 |

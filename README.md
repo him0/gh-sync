@@ -37,7 +37,7 @@ Run `gh sync` anywhere inside a git repository.
 ### What it does
 
 1. **Picks the main remote**: the one given with `--remote`, otherwise the first of `upstream`, `github` and `origin` that exists, otherwise the first remote. In a fork with an `upstream` remote, your branches are synced with the parent repository.
-2. **Fetches it** with `git fetch --prune`, together with every other remote a local branch tracks (such as your fork's `origin`). Branches tracking a remote that can't be fetched are skipped with a warning.
+2. **Fetches it** with `git fetch --prune`, together with every other remote a local branch tracks (such as your fork's `origin`). The remotes are fetched in parallel; set git's `fetch.parallel` to `1` to fetch them one at a time. Branches tracking a remote that can't be fetched are skipped with a warning.
 3. **Compares every local branch**, except [excluded](#excluding-branches) ones, with its upstream, or with the same-named branch on the main remote when it has none.
 
 | Local branch | What gh-sync does |
