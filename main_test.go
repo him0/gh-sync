@@ -5,10 +5,12 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"maps"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"reflect"
+	"runtime"
 	"slices"
 	"strings"
 	"testing"
@@ -490,6 +492,128 @@ func TestReadRefs(t *testing.T) {
 	}
 	if refs.remoteRefs["refs/remotes/origin/gone"] {
 		t.Errorf("remoteRefs has pruned refs/remotes/origin/gone")
+	}
+}
+
+// TestCountAhead checks the counts for branches with and without commits of
+// their own, and that a base whose name ends the format atom early is an
+// error instead of a comparison against another ref.
+func TestCountAhead(t *testing.T) {
+	if !gitCountsAhead(t) {
+		t.Skip("needs git 2.41 or later")
+	}
+	f := newSyncFixture(t)
+	f.localGit("branch", "--no-track", "merged", "main")
+	f.localGit("checkout", "--quiet", "-b", "topic/a")
+	f.commit(f.local, "a-1")
+	f.commit(f.local, "a-2")
+
+	got, err := countAhead("refs/remotes/origin/main", []string{"merged", "topic/a", "missing"})
+	if err != nil {
+		t.Fatalf("countAhead() error: %v", err)
+	}
+	if want := map[string]int{"merged": 0, "topic/a": 2}; !maps.Equal(got, want) {
+		t.Errorf("countAhead() = %v, want %v", got, want)
+	}
+
+	// topic/a is not in these bases but is in origin/topic, which the atom
+	// would name if it ended at the ")". The second base still prints two
+	// numbers then, since its other atoms take up the rest of the format.
+	f.localGit("update-ref", "refs/remotes/origin/topic", "topic/a")
+	for _, base := range []string{
+		"refs/remotes/origin/topic)x",
+		"refs/remotes/origin/topic)%(if)%(then)x%(else)%(end",
+	} {
+		f.localGit("update-ref", base, "main")
+		if got, err := countAhead(base, []string{"topic/a"}); err == nil {
+			t.Errorf("countAhead(%q) = %v, want an error", base, got)
+		}
+	}
+}
+
+// gitCountsAhead reports whether the installed git is new enough for
+// countAhead (2.41).
+func gitCountsAhead(t *testing.T) bool {
+	t.Helper()
+	cmd := exec.Command("git", "for-each-ref", "--format=%(ahead-behind:HEAD)", "--stdin")
+	cmd.Dir = setupTestRepo(t)
+	cmd.Stdin = strings.NewReader("refs/heads/main\n")
+	return cmd.Run() == nil
+}
+
+// TestRunComparesWithDefaultBranch checks that gone and untracked branches are
+// compared with the default branch in one git call, and one by one, with the
+// same result and a single note under --verbose, when git is too old for that.
+func TestRunComparesWithDefaultBranch(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("wraps git in a shell script")
+	}
+	realGit, err := exec.LookPath("git")
+	if err != nil {
+		t.Fatal(err)
+	}
+	batches := gitCountsAhead(t)
+	for _, oldGit := range []bool{false, true} {
+		t.Run(fmt.Sprintf("oldGit=%v", oldGit), func(t *testing.T) {
+			f := newSyncFixture(t)
+			for _, name := range []string{"merged-a", "merged-b"} {
+				f.pushMergedGoneBranch(name)
+			}
+			f.pushUpstreamBranch("unmerged", "u-1", "u-2")
+			f.trackRemoteBranch("unmerged")
+			f.deleteRemoteBranch("unmerged")
+			f.localGit("branch", "--no-track", "untracked", "main")
+
+			// The wrapper logs each call, and as an old git rejects --stdin.
+			bin := t.TempDir()
+			log := filepath.Join(bin, "log")
+			reject := ""
+			if oldGit {
+				reject = `case "$*" in *ahead-behind:*) echo "error: unknown option 'stdin'" >&2; exit 129;; esac` + "\n"
+			}
+			script := fmt.Sprintf("#!/bin/sh\necho \"$*\" >>'%s'\n%sexec '%s' \"$@\"\n", log, reject, realGit)
+			if err := os.WriteFile(filepath.Join(bin, "git"), []byte(script), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+			res := f.sync("--dry-run")
+			assertNotContains(t, "stderr without --verbose", res.stderr, "git 2.41")
+			if err := os.Remove(log); err != nil {
+				t.Fatal(err)
+			}
+
+			res = f.sync("--verbose")
+			if res.err != nil {
+				t.Fatalf("run() error: %v", res.err)
+			}
+			assertContains(t, "stdout", res.stdout, "Deleted branch merged-a ")
+			assertContains(t, "stdout", res.stdout, "Deleted branch merged-b ")
+			assertContains(t, "stderr", res.stderr, "warning: 'unmerged' was deleted on origin, but 2 commits are not in 'main'")
+			assertContains(t, "stderr", res.stderr, "note: 'untracked' has no upstream config and no commits that are not in 'main'; skipping\n")
+			wantNotes := 0
+			if oldGit || !batches {
+				wantNotes = 1
+			}
+			if got := strings.Count(res.stderr, "note: git 2.41 or later compares branches with 'main' faster\n"); got != wantNotes {
+				t.Errorf("stderr has the old git note %d times, want %d:\n%s", got, wantNotes, res.stderr)
+			}
+
+			calls, err := os.ReadFile(log)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := strings.Count(string(calls), "ahead-behind:"); got != 1 {
+				t.Errorf("git for-each-ref with ahead-behind ran %d times, want 1:\n%s", got, calls)
+			}
+			want := 0
+			if oldGit || !batches {
+				want = 4
+			}
+			if got := strings.Count(string(calls), "rev-list --left-right"); got != want {
+				t.Errorf("git rev-list ran %d times, want %d:\n%s", got, want, calls)
+			}
+		})
 	}
 }
 
