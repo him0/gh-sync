@@ -91,7 +91,8 @@ const (
 // --force is never repeated: the user should look at the worktree first.
 func removeRefusal(stderr string, err error) string {
 	switch {
-	case strings.Contains(stderr, "contains modified or untracked files"):
+	case strings.Contains(stderr, "contains modified or untracked files"),
+		strings.Contains(stderr, "' is dirty, use --force"): // older git, such as 2.23
 		return refusalDirty
 	case strings.Contains(stderr, "cannot remove a locked working tree"):
 		return refusalLocked

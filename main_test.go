@@ -2929,6 +2929,7 @@ func TestRemoveRefusal(t *testing.T) {
 		want   string
 	}{
 		{"dirty", "fatal: '/wt' contains modified or untracked files, use --force to delete it\n", "has modified or untracked files"},
+		{"modified in git 2.23", "fatal: '/w' is dirty, use --force to delete it\n", "has modified or untracked files"},
 		{"locked", "fatal: cannot remove a locked working tree;\nuse 'remove -f -f' to override or unlock first\n", "is locked"},
 		{"locked with a reason", "fatal: cannot remove a locked working tree, lock reason: in use;\nuse 'remove -f -f' to override or unlock first\n", "is locked"},
 		{"submodules", "fatal: working trees containing submodules cannot be moved or removed\n", "couldn't be removed: working trees containing submodules cannot be moved or removed"},
