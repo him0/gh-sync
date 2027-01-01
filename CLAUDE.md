@@ -10,4 +10,4 @@ gh-sync is a GitHub CLI extension written in Go. README.md, the code and the con
 - After adding a workflow or changing a `uses:` line, run `gh actions-lock` at the repository root and commit `.github/workflows/actions.lock` (requires `gh extension install github/gh-actions-lock`).
   - Never edit `actions.lock` by hand, and keep the full tags it writes (`@v7.0.1`, not `@v7`).
   - To advance a ref that moved upstream, review the upstream history, then run `gh actions-lock --relock`.
-- To release, push a `v*` tag (e.g. `git tag v1.0.0 && git push origin v1.0.0`).
+- To release, push a `v*` tag (e.g. `git tag v1.0.0 && git push origin v1.0.0`). Where tags can't be pushed, such as in a cloud session, run the Release workflow on `main` instead: `gh api repos/him0/gh-sync/actions/workflows/release.yml/dispatches -f ref=main -f 'inputs[version]=v1.0.0'`.
