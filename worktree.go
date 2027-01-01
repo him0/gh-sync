@@ -91,7 +91,8 @@ const (
 // --force is never repeated: the user should look at the worktree first.
 func removeRefusal(stderr string, err error) string {
 	switch {
-	case strings.Contains(stderr, "contains modified or untracked files"):
+	case strings.Contains(stderr, "contains modified or untracked files"),
+		strings.Contains(stderr, "' is dirty, use --force"): // older git, such as 2.23
 		return refusalDirty
 	case strings.Contains(stderr, "cannot remove a locked working tree"):
 		return refusalLocked
@@ -110,7 +111,8 @@ func removeRefusal(stderr string, err error) string {
 //
 // It can't see everything: git also refuses a worktree with initialized
 // submodules, or one whose administrative files are broken, and the worktree
-// can change before the real run.
+// can change before the real run. Before git 2.31 it also misses the lock of a
+// worktree whose directory is gone.
 func predictRemoveRefusal(path string, locked bool) string {
 	if locked {
 		return refusalLocked
@@ -118,6 +120,9 @@ func predictRemoveRefusal(path string, locked bool) string {
 	if _, err := os.Stat(path); errors.Is(err, os.ErrNotExist) {
 		// git removes the record of a worktree whose directory is gone.
 		return ""
+	}
+	if hasLockFile(path) {
+		return refusalLocked
 	}
 	stdout, stderr, err := gitOutputC("-C", path, "status", "--porcelain", "--ignore-submodules=none")
 	if err != nil {
@@ -127,6 +132,18 @@ func predictRemoveRefusal(path string, locked bool) string {
 		return refusalDirty
 	}
 	return ""
+}
+
+// hasLockFile reports whether the worktree at path, which must exist, is
+// locked, from the file `git worktree lock` creates. Git before 2.31 doesn't
+// list locks in `git worktree list --porcelain`.
+func hasLockFile(path string) bool {
+	gitDir, err := gitOutput("-C", path, "rev-parse", "--absolute-git-dir")
+	if err != nil {
+		return false
+	}
+	_, err = os.Stat(filepath.Join(strings.TrimRight(string(gitDir), "\r\n"), "locked"))
+	return err == nil
 }
 
 // printWorktreeSkips reports the branches that were not deleted or not

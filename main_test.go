@@ -47,10 +47,9 @@ func setupTestRepo(t *testing.T) string {
 	dir := t.TempDir()
 
 	cmds := [][]string{
-		// -c init.defaultBranch is honored by `git init` on git 2.28+; for
-		// older versions, the env-style override still works because git
-		// resolves config before reading the subcommand.
-		{"git", "-c", "init.defaultBranch=main", "init"},
+		// init.defaultBranch and `git init -b` need git 2.28.
+		{"git", "init"},
+		{"git", "symbolic-ref", "HEAD", "refs/heads/main"},
 		{"git", "config", "user.email", "test@test.com"},
 		{"git", "config", "user.name", "Test"},
 		{"git", "config", "commit.gpgsign", "false"},
@@ -2930,6 +2929,7 @@ func TestRemoveRefusal(t *testing.T) {
 		want   string
 	}{
 		{"dirty", "fatal: '/wt' contains modified or untracked files, use --force to delete it\n", "has modified or untracked files"},
+		{"modified in git 2.23", "fatal: '/w' is dirty, use --force to delete it\n", "has modified or untracked files"},
 		{"locked", "fatal: cannot remove a locked working tree;\nuse 'remove -f -f' to override or unlock first\n", "is locked"},
 		{"locked with a reason", "fatal: cannot remove a locked working tree, lock reason: in use;\nuse 'remove -f -f' to override or unlock first\n", "is locked"},
 		{"submodules", "fatal: working trees containing submodules cannot be moved or removed\n", "couldn't be removed: working trees containing submodules cannot be moved or removed"},
@@ -3008,10 +3008,9 @@ func TestRunRejectsInvalidRemoveWorktreesConfig(t *testing.T) {
 	if res.err == nil {
 		t.Fatal("run() error = nil, want an error")
 	}
-	want := "fatal: couldn't read gh-sync.removeWorktrees: bad boolean config value 'maybe' for 'gh-sync.removeworktrees'\n"
-	if res.stderr != want {
-		t.Errorf("stderr = %q, want %q", res.stderr, want)
-	}
+	// The rest is git's message, which older versions word differently.
+	assertContains(t, "stderr", res.stderr, "fatal: couldn't read gh-sync.removeWorktrees: bad ")
+	assertContains(t, "stderr", res.stderr, "config value 'maybe' for 'gh-sync.removeworktrees'")
 	f.assertBranchAt("main", before)
 }
 
