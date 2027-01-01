@@ -31,8 +31,9 @@ jobs:
         with:
           go-version-file: go.mod
 
+      # One OS is enough for the race detector, which slows the tests down.
       - name: go test
-        run: go test ./...
+        run: go test ${{ matrix.os == 'ubuntu-latest' && '-race' || '' }} ./...
 
   test-oldest-git:
     name: Test (oldest supported git)
